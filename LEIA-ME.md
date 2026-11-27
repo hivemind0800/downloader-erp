@@ -202,22 +202,35 @@ O exe junta o painel e o CLI e **não precisa de Python instalado** para rodar.
 
 ### Atualização automática (GitHub Releases)
 
+O repositório já vem configurado: **`tiago-txt/downloader-erp`**.
 O painel consulta as releases do GitHub e, quando há versão nova, **avisa e pergunta**
 antes de atualizar (nunca instala sozinho).
 
-1. Em **Configurações e Ferramentas → Atualizações**, preencha **Repositório** no formato
-   `dono/repositorio` (o mesmo do endereço `github.com/dono/repositorio`). Também pode ser
-   definido no `config.json` (`"atualizacao_repo": "dono/repositorio"`).
-2. Para publicar uma versão: suba `VERSAO` em `versao.py`, rode `build_exe.bat`, crie uma
-   release no GitHub com a tag `v1.6.1` (igual à versão) e **anexe `dist\BaixadorXML.exe`**
-   como arquivo (asset) da release. Também funciona com release "pre-release", se o canal
-   estiver em `pre`.
+1. Em **Configurações e Ferramentas → Atualizações** o campo **Repositório** já vem
+   preenchido (`tiago-txt/downloader-erp`). Para trocar, use o formato `dono/repositorio`
+   (o mesmo do endereço `github.com/dono/repositorio`) ou o `config.json`
+   (`"atualizacao_repo": "dono/repositorio"`).
+2. Para publicar uma versão: suba `VERSAO` em `versao.py`, rode `build_exe.bat`, e publique
+   a release.
+   - **Pelo site**: em `github.com/tiago-txt/downloader-erp/releases/new`, tag `v1.6.0`,
+     título `v1.6.0`, e **anexe `dist\BaixadorXML.exe`** na área de arquivos.
+   - **Pelo script** (mais rápido, precisa de um token):
+     ```bat
+     set GITHUB_TOKEN=seu_token
+     python publicar_release.py
+     ```
+     O token precisa do escopo `repo` (classic) ou "Contents: Read and write"
+     (fine-grained). O script cria a release, anexa o EXE e confere pela mesma API que
+     o painel usa.
+   - O canal `pre` aceita releases marcadas como *pre-release*; o `estavel` usa a `latest`.
 3. No painel, **Verificar atualizações** consulta na hora; com *Verificar sozinho ao abrir*
    ligado, ele checa no máximo uma vez por dia (`atualizacao_intervalo_horas`).
 
-Como funciona a troca: o EXE novo é baixado para a pasta temporária, um `.bat` espera o
-programa fechar, troca o `BaixadorXML.exe` (o antigo fica como `BaixadorXML.exe.old`) e abre
-a versão nova. **Config, trabalhos, manifestos, logs e XMLs não são tocados.**
+Como funciona a troca: o EXE novo é baixado para a pasta temporária e **ele mesmo** roda como
+instalador (`--aplicar-atualizacao`), espera o programa fechar, troca o `BaixadorXML.exe`
+(o antigo fica como `BaixadorXML.exe.old`) e abre a versão nova. Não usa `.bat`, então
+caminho com acento/espaço funciona. **Config, trabalhos, manifestos, logs e XMLs não são
+tocados.** O log da instalação fica em `%TEMP%\baixador_atualizacao.log`.
 Se o repositório não estiver configurado, a verificação é ignorada sem erro.
 
 ## Paralelismo (abas)
