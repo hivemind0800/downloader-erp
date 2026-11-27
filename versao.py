@@ -11,10 +11,12 @@ from __future__ import annotations
 # Formato: MAIOR.MENOR.CORRECAO (aceita tambem 4 numeros).
 VERSAO = "1.6.0"
 
-# Repositorio padrao no formato "dono/repositorio". Pode ser trocado no
-# painel (Configuracoes -> Atualizacoes) ou no config.json
-# ("atualizacao_repo").
-REPO_PADRAO = "tiago-txt/downloader-erp"
+# Repositorio oficial das releases. Fica FIXO no codigo (nao e configuravel no
+# painel): assim qualquer instalacao aponta para a mesma fonte de atualizacao.
+REPO = "hivemind0800/downloader-erp"
+
+# Mantido por compatibilidade; e o mesmo valor de REPO.
+REPO_PADRAO = REPO
 
 
 def versao_tupla(texto: str) -> tuple[int, ...]:

@@ -1149,11 +1149,12 @@ class Config:
     # refaz o dia/bloco sozinho, em vez de encerrar a rodada.
     tentativas_reconexao: int = 2     # 0 desliga a retentativa automatica
     espera_reconexao: int = 90        # segundos esperando o ERP voltar
-    # Atualizacao pelas releases do GitHub.
-    atualizacao_repo: str = ""        # "dono/repositorio"
+    # Atualizacao pelas releases do GitHub (repositorio fixo em versao.py).
     atualizacao_auto: bool = True     # verifica sozinho ao abrir o painel
     atualizacao_canal: str = "estavel"  # estavel | pre
     atualizacao_intervalo_horas: int = 24
+    # Ignorado: mantido so para configs antigos. O repositorio e fixo.
+    atualizacao_repo: str = ""
 
     @property
     def staging_root(self) -> Path:
@@ -1240,7 +1241,6 @@ class Config:
             "log_detalhado": bool(self.log_detalhado),
             "tentativas_reconexao": int(self.tentativas_reconexao),
             "espera_reconexao": int(self.espera_reconexao),
-            "atualizacao_repo": str(self.atualizacao_repo or ""),
             "atualizacao_auto": bool(self.atualizacao_auto),
             "atualizacao_canal": str(self.atualizacao_canal or "estavel"),
             "atualizacao_intervalo_horas": int(

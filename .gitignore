@@ -34,3 +34,6 @@ __pycache__/
 
 # Arquivos de estado do painel
 logs/
+
+# Token de publicacao de releases (uso local, nunca versionar)
+.github_token

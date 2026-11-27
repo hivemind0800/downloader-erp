@@ -107,6 +107,19 @@ def normalizar_repo(repo: str) -> str:
     return texto
 
 
+def repositorio_oficial() -> str:
+    """Repositorio fixo das releases (versao.py).
+
+    De proposito NAO le config.json: a fonte de atualizacao tem que ser a
+    mesma em todas as instalacoes. Se o modulo de versao estiver ausente,
+    cai no valor conhecido.
+    """
+    fixo = str(getattr(versao_mod, "REPO", "") or "").strip()
+    if not fixo:
+        fixo = str(getattr(versao_mod, "REPO_PADRAO", "") or "").strip()
+    return normalizar_repo(fixo)
+
+
 def _pedir_json(url: str, timeout: float = 20.0):
     req = urllib.request.Request(
         url,
@@ -185,13 +198,14 @@ def verificar(
 ) -> Release:
     """Consulta a ultima release e diz se ha versao nova.
 
-    `canal`: "estavel" (latest) ou "pre" (inclui pre-releases).
+    O repositorio e o oficial (fixo em versao.py); o parametro `repo` existe
+    so para testes. `canal`: "estavel" (latest) ou "pre" (inclui pre-releases).
     """
-    nome = normalizar_repo(repo or getattr(versao_mod, "REPO_PADRAO", ""))
+    nome = normalizar_repo(repo) or repositorio_oficial()
     if not nome or "/" not in nome:
         raise ErroAtualizacao(
-            "Nenhum repositorio configurado. Em Configuracoes e Ferramentas, "
-            "preencha 'Repositorio' no formato dono/repositorio."
+            "Repositorio de atualizacao nao definido no programa "
+            "(versao.py -> REPO). Avise o suporte."
         )
     if canal == "pre":
         url = f"https://api.github.com/repos/{nome}/releases?per_page=10"

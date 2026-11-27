@@ -290,9 +290,13 @@ class Painel:
             value=bool(getattr(self.cfg, "conferir_antes_continuar", True))
         )
         self.trabalho_var = tk.StringVar()
-        self.repo_var = tk.StringVar(
-            value=str(getattr(self.cfg, "atualizacao_repo", "") or "")
-        )
+        repo_painel = ""
+        if updater is not None:
+            try:
+                repo_painel = updater.repositorio_oficial()
+            except Exception:
+                repo_painel = ""
+        self.repo_var = tk.StringVar(value=repo_painel)
         self.atu_auto_var = tk.BooleanVar(
             value=bool(getattr(self.cfg, "atualizacao_auto", True))
         )
@@ -858,7 +862,10 @@ class Painel:
         atu.columnconfigure(1, weight=1)
 
         tb.Label(atu, text="Repositório").grid(row=0, column=0, sticky="w")
-        e_repo = tb.Entry(atu, textvariable=self.repo_var)
+        e_repo = tb.Entry(
+            atu, textvariable=self.repo_var, state="readonly",
+            readonlybackground="#eef2f7",
+        )
         e_repo.grid(row=0, column=1, sticky="ew", padx=(6, 8))
         self.btn_atualizar = tb.Button(
             atu, text="Verificar atualizações", command=self._verificar_atualizacao,
@@ -901,9 +908,9 @@ class Painel:
         self._travar(e_teste)
         self._tip(
             e_repo,
-            "Repositório do GitHub onde ficam as releases, no formato "
-            "dono/repositorio (ex.: minhaconta/baixador-xml). O programa "
-            "compara a versão publicada lá com a instalada aqui.",
+            "Repositório oficial das atualizações, definido no próprio "
+            "programa (versao.py). Não é editável aqui para que todas as "
+            "instalações apontem para a mesma fonte.",
         )
         self._tip(
             self.btn_atualizar,
@@ -1123,7 +1130,8 @@ class Painel:
         except Exception:
             minutos = 1
         cfg.modo_trabalho_aviso = minutos * 60
-        cfg.atualizacao_repo = self.repo_var.get().strip()
+        # O repositorio de atualizacao e fixo no programa (versao.py), nao vai
+        # para o config.json: assim todas as instalacoes usam a mesma fonte.
         cfg.atualizacao_auto = bool(self.atu_auto_var.get())
         cfg.atualizacao_canal = self.atu_canal_var.get().strip() or "estavel"
         try:
@@ -2179,12 +2187,13 @@ class Painel:
             pass
 
     def _ler_repo(self) -> str:
+        """Repositorio oficial das releases (fixo no programa)."""
         if updater is None:
             return ""
-        return updater.normalizar_repo(
-            self.repo_var.get().strip()
-            or str(getattr(self.cfg, "atualizacao_repo", "") or "")
-        )
+        try:
+            return updater.repositorio_oficial()
+        except Exception:
+            return ""
 
     def _verificar_atualizacao(self, silencioso: bool = False) -> None:
         """Consulta a release mais nova do GitHub e oferece a atualizacao."""
@@ -2198,18 +2207,14 @@ class Painel:
         repo = self._ler_repo()
         if not repo:
             self._atu_texto(
-                "Informe o repositório (dono/repositório) para verificar "
-                "atualizações.",
+                "O programa não tem o repositório de atualização definido.",
                 erro=True,
             )
             if not silencioso:
-                messagebox.showinfo(
+                messagebox.showwarning(
                     "Atualizações",
-                    "Falta configurar o repositório do GitHub.\n\n"
-                    "Em 'Configurações e Ferramentas', seção Atualizações, "
-                    "preencha o campo Repositório no formato "
-                    "dono/repositorio (o mesmo do endereço "
-                    "github.com/dono/repositorio).",
+                    "Este build não sabe de onde baixar atualizações "
+                    "(versao.py -> REPO). Avise o suporte.",
                 )
             return
         self._atu_verificando = True
