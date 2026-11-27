@@ -1,0 +1,36 @@
+# Dados locais do operador (nunca versionar)
+config.json
+estado.json
+progresso.json
+*.log
+
+# Trabalhos e manifestos reais (contem dados do cliente)
+trabalhos/
+manifestos/
+conferencias/
+diagnosticos/
+quarentena/
+backups/
+
+# Acervo de XMLs e staging
+_tmp_baixador/
+REDE NOVO POSTO/
+
+# Build
+build/
+dist/
+*.spec.bak
+BaixadorXML.exe
+BaixadorXML*.exe
+versao_exe.txt
+
+# Planilhas e diagnosticos
+*.xlsx
+diagnostico_*
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Arquivos de estado do painel
+logs/

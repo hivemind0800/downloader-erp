@@ -1,0 +1,2583 @@
+# -*- coding: utf-8 -*-
+"""Painel (Tkinter + ttkbootstrap) para configurar e disparar o baixador de XML.
+
+Rode pelo painel.bat (ele eleva). O processamento roda em um subprocesso,
+com o log aparecendo nesta janela.
+
+Esta versao mudou APENAS a interface: ttkbootstrap, abas, barra de progresso,
+badges e log colorido. Nenhuma regra de negocio foi alterada.
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from datetime import date, datetime
+from pathlib import Path
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+try:
+    import ttkbootstrap as tb
+except Exception:  # dependencia opcional: main() avisa se faltar
+    tb = None  # type: ignore[assignment]
+
+APP_DIR = (
+    Path(sys.executable).resolve().parent
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parent
+)
+sys.path.insert(0, str(APP_DIR))
+
+try:
+    import baixar_xml as bx
+except (Exception, SystemExit) as exc:  # dependencia faltando ou config invalida
+    raiz = tk.Tk()
+    raiz.withdraw()
+    messagebox.showerror(
+        "Baixador XML",
+        "Nao consegui carregar o baixar_xml.py.\n\n"
+        f"{exc}\n\nRode o executar.bat uma vez para conferir as dependencias.",
+    )
+    sys.exit(1)
+
+try:
+    import versao as versao_mod
+except Exception:  # pragma: no cover
+    versao_mod = None  # type: ignore[assignment]
+
+try:
+    import atualizacao as updater
+except Exception:  # pragma: no cover
+    updater = None  # type: ignore[assignment]
+
+VERSAO_APP = getattr(versao_mod, "VERSAO", "?")
+
+TITULO = "Baixador XML - Painel"
+
+# ---- tema (troque aqui em um lugar so) -------------------------------------
+TEMA = "flatly"          # claro (padrao)
+# TEMA = "darkly"        # escuro
+TEMA_ESCURO = TEMA in ("darkly", "superhero", "cyborg", "vapor", "solar")
+
+TAXA_ESTIMADA = {1: 0.50, 2: 0.95, 3: 1.40, 4: 1.65, 5: 1.85}
+BLOCO_OPCOES = (
+    ("Dia a dia", "dia"),
+    ("7 em 7 dias", "7"),
+    ("15 em 15 dias", "15"),
+    ("Mês a mês", "mes"),
+)
+BLOCO_ROTULO_POR_MODO = {modo: rotulo for rotulo, modo in BLOCO_OPCOES}
+MODO_POR_ROTULO = {rotulo: modo for rotulo, modo in BLOCO_OPCOES}
+DESCRICAO = (
+    "O que faz: baixa os XMLs do ERP dia a dia (ou em blocos de 7, 15 ou um mês), "
+    "em abas paralelas. Cada dia é conferido por manifesto e só entra no acervo "
+    "quando completo; se falhar, o staging fica e a próxima rodada retoma. "
+    "Trabalho = um JSON por base e período."
+)
+
+AJUDA = (
+    DESCRICAO + "\n\n"
+    "Configuração:\n"
+    "• Base: empresa/banco que aparece no título do ERP. Para outra base, "
+    "mude aqui e crie um novo trabalho.\n"
+    "• Abas: quantas abas do Processamento salvam juntas (5 é o ponto doce).\n"
+    "• Lote: dias por rodada; 0 = todos os pendentes.\n"
+    "• Baixar em: Dia a dia pesquisa e salva um dia por vez no ERP. "
+    "7 em 7, 15 em 15 e Mês a mês pesquisam o intervalo inteiro, salvam tudo "
+    "numa tacada e separam os XMLs por dia no final (bem mais rápido). O lote "
+    "continua valendo para dividir os dias entre as abas; se um bloco não "
+    "fechar a conta, os dias ficam em FALHA (use Dia a dia ou Retentar falhas).\n"
+    "• Gerar log detalhado: desligado, o arquivo de log recebe só avisos, "
+    "erros e o resumo da rodada; a janela do painel continua mostrando o "
+    "andamento normal.\n"
+    "• Pasta XML: acervo final; o staging fica em _tmp_baixador, na pasta pai.\n"
+    "• Avançado: abre o config.json para ajustar situação/índice, espera, "
+    "timeouts e tentativas.\n\n"
+    "Trabalho:\n"
+    "• Continuar trabalho: processa os próximos dias PENDENTE/FALHA do JSON "
+    "escolhido, em blocos do tamanho do lote.\n"
+    "• Retentar falhas: processa SOMENTE os dias em FALHA do JSON escolhido, "
+    "sem validar o acervo antes. Use quando a rodada terminou com falhas "
+    "(ex.: queda de conexão, conferência sem bater) e você quer tentar de "
+    "novo sem mexer nos dias pendentes.\n"
+    "• Exportar mensais: gera o CSV do trabalho; não abre o ERP.\n"
+    "• Validar trabalho: valida SOMENTE o trabalho escolhido contra os XMLs; "
+    "separa NF-e de eventos e mostra faltantes, inválidos, duplicados e "
+    "arquivos fora dos manifestos.\n"
+    "• Contar acervo: conta os XMLs que existem de verdade na pasta, pela "
+    "data de emissão dentro de cada XML (não pelo manifesto), e compara dia "
+    "a dia com os registros do trabalho. Use para bater o período quando o "
+    "JSON diz mais arquivos do que realmente existiu. Somente leitura.\n"
+    "• Conferir no ERP: pergunta ao próprio sistema quantos registros existem "
+    "em cada dia do período (pesquisa, marca e desmarca, sem salvar) e "
+    "compara com o trabalho. É a conferência do total real do sistema; "
+    "também somente leitura.\n"
+    "• Validar antes de continuar: se marcado, os dias OK são validados antes "
+    "de continuar e a rodada para se faltar arquivo. Desmarque para continuar "
+    "sem validar (ou confirme no aviso de bloqueio).\n"
+    "• Criar/continuar período: cria um JSON novo para o período ou retoma o "
+    "existente. “Novo trabalho” força um JSON novo, mesmo se já existir.\n"
+    "• Testar automação: marca e desmarca um dia no ERP, mas NÃO salva XML "
+    "nem altera o trabalho. Use para ver se a rotina funciona nesta máquina.\n"
+    "• Diagnóstico: gera um ZIP com logs, estado, trabalho e trecho do log do "
+    "ERP para enviar ao suporte quando aparecer um erro desconhecido.\n"
+    "• Reconferir Suspeitos: procura dias SEM REGISTROS/FALHA que na verdade "
+    "tem XML no acervo, manifesto ou staging (é o que acontece quando o ERP "
+    "perde a conexão e a pesquisa volta vazia). Mostra a lista e, se você "
+    "confirmar, devolve esses dias para PENDENTE. Nada é apagado.\n"
+    "• Atualizações: em Configurações, informe o repositório do GitHub "
+    "(dono/repositorio). O painel consulta a última release e, com sua "
+    "confirmação, baixa o BaixadorXML.exe novo e troca o executável. Config, "
+    "trabalhos, manifestos e XMLs não são alterados.\n\n"
+    "Falhas e retentativas:\n"
+    "• Quando um dia não bate a conferência (ou o ERP cai), ele fica FALHA e "
+    "o staging é mantido.\n"
+    "• Queda de conexão do ERP: o programa espera a rede voltar "
+    "(`espera_reconexao`, padrão 90 s) e refaz o dia/bloco sozinho, até "
+    "`tentativas_reconexao` vezes. Só encerra a rodada se o ERP não voltar.\n"
+    "• Um \"0 registros\" só é aceito como SEM REGISTROS depois que o ERP "
+    "responde normal em um dia de controle que já se sabe ter registros. "
+    "Isso impede que uma queda de conexão marque dias inteiros como vazios.\n"
+    "• Na mesma rodada, o programa faz automaticamente "
+    "`retentativas_falhas` voltas extras só nos dias que falharam "
+    "(config.json, padrão 1; 0 desliga).\n"
+    "• Depois, use 'Retentar falhas' no painel (ou `--falhas` no console) para "
+    "tentar de novo quantas vezes quiser.\n\n"
+    "Se a rotina não funcionar:\n"
+    "• veja o log e o erro do teste;\n"
+    "• confira Base, ERP aberto/logado e Execute como administrador;\n"
+    "• ajuste situação/índice, espera e timeouts no config.json (Avançado);\n"
+    "• os IDs dos controles do ERP (dateEditInicial, btnPesquisar etc.) não "
+    "são parâmetros: se o ERP mudar a tela, o código precisa ser ajustado.\n\n"
+    "A planilha foi desativada; o trabalho JSON é a fonte de verdade.\n\n"
+    "Durante a execução:\n"
+    "• deixe o ERP aberto e logado;\n"
+    "• não use o mouse/teclado;\n"
+    "• o painel fica em foco enquanto o ERP salva; o ERP volta quando precisa clicar;\n"
+    "• se um dia falhar, o staging fica e a próxima rodada retoma;\n"
+    "• Parar encerra o processo, mas o save no ERP pode continuar."
+)
+
+
+class Tooltip:
+    """Dica flutuante simples para explicar cada controle."""
+
+    def __init__(self, widget, texto: str):
+        self.widget = widget
+        self.texto = texto
+        self.tip = None
+        self._after = None
+        widget.bind("<Enter>", self._agendar, add="+")
+        widget.bind("<Leave>", self._esconder, add="+")
+        widget.bind("<ButtonPress>", self._esconder, add="+")
+
+    def _agendar(self, _evento=None) -> None:
+        self._cancelar()
+        self._after = self.widget.after(450, self._mostrar)
+
+    def _cancelar(self) -> None:
+        if self._after is not None:
+            try:
+                self.widget.after_cancel(self._after)
+            except Exception:
+                pass
+            self._after = None
+
+    def _mostrar(self) -> None:
+        if self.tip is not None:
+            return
+        x = self.widget.winfo_rootx() + 10
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+        self.tip = tk.Toplevel(self.widget)
+        self.tip.wm_overrideredirect(True)
+        self.tip.wm_geometry(f"+{x}+{y}")
+        try:
+            self.tip.attributes("-topmost", True)
+        except Exception:
+            pass
+        tk.Label(
+            self.tip, text=self.texto, justify="left", background="#fffbe6",
+            foreground="#1f2937", relief="solid", borderwidth=1,
+            wraplength=380, font=("Segoe UI", 9), padx=6, pady=4,
+        ).pack()
+
+    def _esconder(self, _evento=None) -> None:
+        self._cancelar()
+        if self.tip is not None:
+            try:
+                self.tip.destroy()
+            except Exception:
+                pass
+            self.tip = None
+
+
+class Painel:
+    def __init__(self, raiz: tk.Tk):
+        self.raiz = raiz
+        self.cfg = bx.Config.load()
+        self.proc: subprocess.Popen | None = None
+        self.log_fh = None
+        self.log_path: Path | None = None
+        self.log_pos = 0
+        # Quando o log detalhado esta desligado, a saida completa vai para um
+        # temporario (so para a tela) e o arquivo em logs/ recebe apenas
+        # avisos/erros. Assim a pasta de logs nao cresce tanto.
+        self.log_temp_path: Path | None = None
+        self.log_filtrado_path: Path | None = None
+        self.trabalhos: list[bx.Trabalho] = []
+        self.ultima_linha = ""
+        self.status_path: Path | None = None
+        self._ultimo_estado = ""
+        self._ultimo_foco = 0.0
+        self._tooltips: list[Tooltip] = []
+        self.ultimo_args: list[str] = []
+        self.ultimo_rotulo = ""
+        # Controles que ficam desabilitados/ocultos durante a execucao.
+        self._controles: list[tuple[tk.Widget, str]] = []
+        self._botoes_ocultar: list[tk.Widget] = []
+        self._layout: dict[tk.Widget, tuple[str, dict]] = {}
+        self._ordem: dict[str, list[tuple[tk.Widget, dict]]] = {}
+        self._executando = False
+        # Somente apresentacao (progresso/badges do trabalho selecionado).
+        self._badges: dict[str, tk.Widget] = {}
+
+        raiz.title(TITULO)
+        # A altura pedida pelo conteudo pode passar de 1080p: limita a tela.
+        # O log tem rowconfigure(weight=1), entao encolhe junto.
+        try:
+            tela_w = raiz.winfo_screenwidth()
+            tela_h = raiz.winfo_screenheight()
+        except tk.TclError:
+            tela_w, tela_h = 1366, 768
+        # Caber em 1366x768 sem cortar o log.
+        larg = min(1180, max(1000, tela_w - 140))
+        alt = min(tela_h - 90, 900)
+        raiz.geometry(f"{larg}x{max(alt, 620)}")
+        raiz.minsize(940, 700)
+        raiz.protocol("WM_DELETE_WINDOW", self.fechar)
+        self._estilo()
+
+        self.base_var = tk.StringVar(value=self.cfg.base)
+        self.pasta_var = tk.StringVar(value=str(self.cfg.pasta_xml))
+        self.abas_var = tk.IntVar(value=max(1, min(8, int(self.cfg.abas or 5))))
+        # lote 0 = todos: nao pode cair no "or 5", senao 0 vira 5 na tela.
+        self.lote_var = tk.IntVar(value=max(0, int(self.cfg.limite_periodo or 0)))
+        modo_bloco = bx.normalizar_bloco(getattr(self.cfg, "bloco_modo", "dia"))
+        self.bloco_var = tk.StringVar(
+            value=BLOCO_ROTULO_POR_MODO.get(modo_bloco, BLOCO_OPCOES[0][0])
+        )
+        self.log_detalhado_var = tk.BooleanVar(
+            value=bool(getattr(self.cfg, "log_detalhado", False))
+        )
+        self.de_var = tk.StringVar(value=self.cfg.periodo_inicio)
+        self.ate_var = tk.StringVar(value=self.cfg.periodo_fim)
+        self.teste_var = tk.StringVar(value=datetime.now().strftime("%d/%m/%Y"))
+        self.novo_var = tk.BooleanVar(value=False)
+        self.foco_var = tk.BooleanVar(value=True)
+        self.modo_trabalho_var = tk.BooleanVar(
+            value=bool(getattr(self.cfg, "modo_trabalho", False))
+        )
+        self.aviso_var = tk.IntVar(
+            value=max(1, int(getattr(self.cfg, "modo_trabalho_aviso", 60) or 60) // 60)
+        )
+        self.validar_var = tk.BooleanVar(
+            value=bool(getattr(self.cfg, "conferir_antes_continuar", True))
+        )
+        self.trabalho_var = tk.StringVar()
+        self.repo_var = tk.StringVar(
+            value=str(getattr(self.cfg, "atualizacao_repo", "") or "")
+        )
+        self.atu_auto_var = tk.BooleanVar(
+            value=bool(getattr(self.cfg, "atualizacao_auto", True))
+        )
+        self.atu_canal_var = tk.StringVar(
+            value=str(getattr(self.cfg, "atualizacao_canal", "estavel") or "estavel")
+        )
+        self._atu_verificando = False
+        self.rodada_total = 0
+        self.rodada_feitos = 0
+        self.status_var = tk.StringVar(value="Pronto.")
+        # Texto do badge do cabecalho (apresentacao do status_var).
+        self.status_curto_var = tk.StringVar(value="Pronto.")
+        # Progresso do trabalho selecionado (apresentacao).
+        self.progresso_var = tk.DoubleVar(value=0.0)
+        self.pct_var = tk.StringVar(value="—")
+        self.dica_var = tk.StringVar()
+
+        self._montar()
+        self._preparar_layout()
+        self._set_executando(False)
+        self._atualizar_dica()
+        self._alternar_modo_trabalho(salvar=False)
+        self._refresh_trabalhos()
+        # O badge acompanha o status_var (mesma fonte de verdade de antes).
+        self.status_var.trace_add("write", self._status_badge_atualizado)
+        self._status_badge_atualizado()
+        if not ctypes.windll.shell32.IsUserAnAdmin():
+            self.status_var.set(
+                "ATENÇÃO: sem privilégios de administrador. Abra pelo painel.bat."
+            )
+        # Verificacao de versao em segundo plano (nunca instala sem confirmar).
+        try:
+            self.raiz.after(2500, self._verificar_atualizacao_silenciosa)
+        except Exception:
+            pass
+
+    # ---- aparencia ------------------------------------------------------
+    def _estilo(self) -> None:
+        """Fonte/tema dos estilos nomeados (sem mexer em comportamento)."""
+        estilo = getattr(self.raiz, "style", None)
+        if estilo is None:
+            estilo = ttk.Style(self.raiz)
+        try:
+            estilo.theme_use(TEMA)
+        except Exception:
+            try:
+                estilo.theme_use("vista")
+            except tk.TclError:
+                pass
+        estilo.configure("Titulo.TLabel", font=("Segoe UI", 16, "bold"))
+        estilo.configure("Sub.TLabel", font=("Segoe UI", 9))
+        estilo.configure("Dica.TLabel", font=("Segoe UI", 8))
+        estilo.configure("Secao.TLabel", font=("Segoe UI", 10, "bold"))
+        estilo.configure("Acao.TButton", font=("Segoe UI", 9, "bold"))
+        estilo.configure("Parar.TButton", font=("Segoe UI", 9, "bold"))
+
+    def _tip(self, widget, texto: str) -> None:
+        self._tooltips.append(Tooltip(widget, texto))
+
+    def _travar(self, widget) -> None:
+        """Registra um campo que fica desabilitado durante a execucao."""
+        try:
+            estado = str(widget.cget("state"))
+        except Exception:
+            estado = "normal"
+        if estado not in ("normal", "readonly"):
+            estado = "normal"
+        self._controles.append((widget, estado))
+
+    def _ocultar(self, widget) -> None:
+        """Registra um botao que sai da tela durante a execucao."""
+        self._botoes_ocultar.append(widget)
+
+    # ---- montagem -------------------------------------------------------
+    def _montar(self) -> None:
+        raiz = self.raiz
+        raiz.columnconfigure(0, weight=1)
+        # As abas ficam com a altura natural do conteudo; o espaco extra da
+        # janela vai para o log (que e a area util de verdade durante a
+        # execucao). Antes a aba esticava e sobrava um vazio grande no meio.
+        raiz.rowconfigure(1, weight=0)   # abas (altura natural)
+        raiz.rowconfigure(2, weight=1)   # log (absorve o espaco extra)
+
+        self._cabecalho(raiz)
+        self._corpo(raiz)
+        self._area_log(raiz)
+
+    def _cabecalho(self, raiz) -> None:
+        """Cabecalho compacto: titulo, subtitulo e badge de status."""
+        cab = tb.Frame(raiz, padding=(16, 10, 16, 6))
+        cab.grid(row=0, column=0, sticky="ew")
+        cab.columnconfigure(1, weight=1)
+
+        titulos = tb.Frame(cab)
+        titulos.grid(row=0, column=0, sticky="w")
+        tb.Label(titulos, text="Baixador XML", style="Titulo.TLabel").grid(
+            row=0, column=0, sticky="w"
+        )
+        tb.Label(
+            titulos,
+            text=f"Adaptive Business  •  Staging + Manifesto  •  v{VERSAO_APP}",
+            style="Sub.TLabel", bootstyle="secondary",
+        ).grid(row=1, column=0, sticky="w")
+
+        self.status_badge = tb.Label(
+            cab, textvariable=self.status_curto_var,
+            bootstyle="inverse-info", padding=(10, 4), anchor="center",
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.status_badge.grid(row=0, column=2, sticky="e")
+
+        # Ajuda no cabecalho (texto longo saiu do topo da janela).
+        self.b_ajuda = tb.Button(
+            cab, text="Ajuda", command=self._ajuda, bootstyle="info-link",
+            padding=(10, 2),
+        )
+        self.b_ajuda.grid(row=0, column=1, sticky="e", padx=(0, 12))
+        self._ocultar(self.b_ajuda)
+
+        self._tip(
+            self.status_badge,
+            "Resumo do último estado do painel. O histórico completo fica no log.",
+        )
+        self._tip(self.b_ajuda, "Mostra a explicação do programa e de cada botão.")
+
+    def _corpo(self, raiz) -> None:
+        """Notebook com as abas Execucao e Configuracoes/Ferramentas."""
+        self.nb = tb.Notebook(raiz)
+        self.nb.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 4))
+        self.tab_execucao = tb.Frame(self.nb, padding=10)
+        self.tab_config = tb.Frame(self.nb, padding=10)
+        self.nb.add(self.tab_execucao, text="  Execução  ")
+        self.nb.add(self.tab_config, text="  Configurações e Ferramentas  ")
+        self._montar_aba_execucao(self.tab_execucao)
+        self._montar_aba_ferramentas(self.tab_config)
+
+    # ---- aba 1: execucao ------------------------------------------------
+    def _montar_aba_execucao(self, pai) -> None:
+        pai.columnconfigure(0, weight=1)
+
+        # --- Modo trabalho (destaque) ---
+        # Enquanto o ERP so salva, o operador usa o PC. Antes de cada preparacao
+        # o robo avisa com contagem e deixa prorrogar.
+        modo_lf = tb.Labelframe(
+            pai, text=" Modo trabalho — use o computador enquanto baixa ",
+            padding=(12, 8), bootstyle="warning",
+        )
+        self.modo_lf = modo_lf
+        modo_lf.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        modo_lf.columnconfigure(1, weight=1)
+
+        chk_modo = tb.Checkbutton(
+            modo_lf, text="Ligado", variable=self.modo_trabalho_var,
+            bootstyle="warning-round-toggle",
+            command=lambda: self._alternar_modo_trabalho(salvar=True),
+        )
+        chk_modo.grid(row=0, column=0, sticky="w")
+        self.lbl_modo = tb.Label(
+            modo_lf, text="", style="Sub.TLabel", wraplength=700, justify="left",
+        )
+        self.lbl_modo.grid(row=0, column=1, sticky="w", padx=(12, 0))
+
+        linha_aviso = tb.Frame(modo_lf)
+        linha_aviso.grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        tb.Label(linha_aviso, text="Aviso antes de usar o PC:").pack(side="left")
+        spin_aviso = tb.Spinbox(
+            linha_aviso, from_=1, to=30, width=4,
+            textvariable=self.aviso_var,
+        )
+        spin_aviso.pack(side="left", padx=(6, 4))
+        tb.Label(
+            linha_aviso, text="minuto(s)", bootstyle="secondary",
+        ).pack(side="left")
+        tb.Label(
+            linha_aviso,
+            text="  ·  o aviso tem “Prorrogar” para você ganhar mais tempo",
+            bootstyle="secondary", style="Dica.TLabel",
+        ).pack(side="left")
+        self.aviso_var.trace_add(
+            "write", lambda *_: self._alternar_modo_trabalho(salvar=True)
+        )
+
+        # --- Novo periodo ---
+        novo_lf = tb.Labelframe(pai, text=" Novo Período ", padding=(10, 6))
+        novo_lf.grid(row=2, column=0, sticky="ew")
+        novo_lf.columnconfigure(3, weight=1)
+
+        tb.Label(novo_lf, text="De").grid(row=0, column=0, sticky="w")
+        e_de = tb.Entry(novo_lf, textvariable=self.de_var, width=11)
+        e_de.grid(row=0, column=1, sticky="w", padx=(4, 10))
+
+        tb.Label(novo_lf, text="Até").grid(row=0, column=2, sticky="w")
+        e_ate = tb.Entry(novo_lf, textvariable=self.ate_var, width=11)
+        e_ate.grid(row=0, column=3, sticky="w", padx=(4, 10))
+
+        chk_novo = tb.Checkbutton(
+            novo_lf, text="Novo trabalho (novo JSON)", variable=self.novo_var,
+            bootstyle="round-toggle",
+        )
+        chk_novo.grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+        self.btn_periodo = tb.Button(
+            novo_lf, text="Criar / Continuar Período", command=self._periodo,
+            bootstyle="primary", width=24,
+        )
+        self.btn_periodo.grid(row=1, column=3, sticky="e", pady=(6, 0))
+
+        tb.Label(
+            novo_lf,
+            text=("Para outra base: mude a Base em Configurações e marque "
+                  "“Novo trabalho”. Sem essa marca o período continua o JSON."),
+            style="Dica.TLabel", bootstyle="secondary", wraplength=760,
+            justify="left",
+        ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(4, 0))
+
+        # --- Trabalho existente ---
+        trab = tb.Labelframe(pai, text=" Trabalho Existente ", padding=(10, 6))
+        trab.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+        trab.columnconfigure(0, weight=1)
+
+        linha = tb.Frame(trab)
+        linha.grid(row=0, column=0, sticky="ew")
+        linha.columnconfigure(0, weight=1)
+        self.combo = tb.Combobox(linha, textvariable=self.trabalho_var,
+                                 state="readonly")
+        self.combo.grid(row=0, column=0, sticky="ew")
+        self.combo.bind("<<ComboboxSelected>>", lambda _e: self._mostrar_trabalho())
+        b_atualizar = tb.Button(linha, text="Atualizar",
+                                command=self._refresh_trabalhos)
+        b_atualizar.grid(row=0, column=1, padx=(8, 0))
+        b_exportar = tb.Button(linha, text="Exportar Mensais",
+                               command=self._exportar)
+        b_exportar.grid(row=0, column=2, padx=(8, 0))
+
+        self.info = tb.Label(trab, text="", style="Dica.TLabel",
+                             bootstyle="secondary", wraplength=820)
+        self.info.grid(row=1, column=0, sticky="w", pady=(6, 4))
+
+        # --- Progresso + badges ---
+        prog = tb.Frame(trab)
+        prog.grid(row=2, column=0, sticky="ew", pady=(2, 6))
+        prog.columnconfigure(0, weight=1)
+        self.progresso = tb.Progressbar(
+            prog, variable=self.progresso_var, maximum=100.0,
+            bootstyle="success-striped", length=320,
+        )
+        self.progresso.grid(row=0, column=0, sticky="ew")
+        tb.Label(prog, textvariable=self.pct_var, width=26, anchor="e",
+                 bootstyle="secondary").grid(row=0, column=1, padx=(10, 0))
+
+        # Linha da rodada em andamento: aparece so durante a execucao e mostra
+        # o dia/aba atual e os arquivos ja gravados, sem esperar o fim.
+        self.rodada_var = tk.DoubleVar(value=0.0)
+        self.rodada_pct_var = tk.StringVar(value="")
+        self.rodada_lf = tb.Frame(trab)
+        self.rodada_lf.grid(row=3, column=0, sticky="ew", pady=(0, 4))
+        self.rodada_lf.columnconfigure(0, weight=1)
+        self.rodada_prog = tb.Progressbar(
+            self.rodada_lf, variable=self.rodada_var, maximum=100.0,
+            bootstyle="info-striped", length=200,
+        )
+        self.rodada_prog.grid(row=0, column=0, sticky="ew")
+        tb.Label(
+            self.rodada_lf, textvariable=self.rodada_pct_var, width=16,
+            anchor="e", bootstyle="secondary",
+        ).grid(row=0, column=1, padx=(8, 0))
+        self.rodada_lbl = tb.Label(
+            self.rodada_lf, text="", style="Dica.TLabel",
+            bootstyle="secondary", anchor="w", wraplength=820, justify="left",
+        )
+        self.rodada_lbl.grid(row=1, column=0, columnspan=2, sticky="w",
+                             pady=(2, 0))
+        self.rodada_lf.grid_remove()
+
+        badges = tb.Frame(trab)
+        badges.grid(row=4, column=0, sticky="w", pady=(0, 8))
+        definicao = (
+            ("total", "Total", "inverse-secondary"),
+            ("ok", "OK", "inverse-success"),
+            ("pend", "Pendentes", "inverse-info"),
+            ("falha", "Falhas", "inverse-danger"),
+            ("abort", "Abortados", "inverse-warning"),
+            ("sem", "Sem Registros", "inverse-light"),
+        )
+        for i, (chave, rotulo, estilo) in enumerate(definicao):
+            lbl = tb.Label(badges, text=f"{rotulo} 0", bootstyle=estilo,
+                           padding=(8, 2), font=("Segoe UI", 8, "bold"))
+            lbl.grid(row=0, column=i, padx=(0, 6))
+            self._badges[chave] = lbl
+
+        # --- Acoes principais ---
+        # Duas linhas: a primeira com as acoes do trabalho e a segunda com as
+        # opcoes. Antes tudo ficava numa linha so e os botoes estouravam a
+        # largura da janela (o "Parar" ficava cortado).
+        acoes = tb.Frame(trab)
+        acoes.grid(row=5, column=0, sticky="ew")
+        acoes.columnconfigure(3, weight=1)
+        self.btn_continuar = tb.Button(
+            acoes, text="Continuar Trabalho", command=self._continuar,
+            bootstyle="success", width=20,
+        )
+        self.btn_continuar.grid(row=0, column=0, sticky="w")
+        self.btn_retentar = tb.Button(
+            acoes, text="Retentar Falhas", command=self._retentar_falhas,
+            bootstyle="warning-outline",
+        )
+        self.btn_retentar.grid(row=0, column=1, sticky="w", padx=(8, 0))
+        self.btn_reconferir = tb.Button(
+            acoes, text="Reconferir Sem Registros",
+            command=self._reconferir_sem_registros,
+            bootstyle="info-outline",
+        )
+        self.btn_reconferir.grid(row=0, column=2, sticky="w", padx=(8, 0))
+        self.btn_suspeitos = tb.Button(
+            acoes, text="Reconferir Suspeitos",
+            command=self._reconferir_suspeitos,
+            bootstyle="info-outline",
+        )
+        self.btn_suspeitos.grid(row=0, column=3, sticky="w", padx=(8, 0))
+
+        chk_validar = tb.Checkbutton(
+            acoes, text="Validar antes de continuar", variable=self.validar_var,
+        )
+        chk_validar.grid(row=1, column=0, sticky="w", pady=(8, 0))
+        chk_foco = tb.Checkbutton(
+            acoes, text="Manter painel em foco", variable=self.foco_var,
+        )
+        chk_foco.grid(row=1, column=1, sticky="w", padx=(14, 0), pady=(8, 0))
+
+        # "Parar / Abortar" ja existia como self.parar: so trocou o visual.
+        self.btn_parar = tb.Button(
+            acoes, text="Parar / Abortar", command=self.parar, state="disabled",
+            bootstyle="danger",
+        )
+        self.btn_parar.grid(row=1, column=3, sticky="e", pady=(8, 0))
+
+        for campo in (e_de, e_ate, chk_novo, self.combo, chk_validar, chk_foco,
+                      chk_modo, spin_aviso):
+            self._travar(campo)
+        for botao in (self.btn_periodo, b_atualizar, b_exportar,
+                      self.btn_continuar, self.btn_retentar,
+                      self.btn_reconferir, self.btn_suspeitos):
+            self._ocultar(botao)
+
+        self._tip(self.combo, "Trabalho = um JSON por base + período. "
+                              "Escolha qual continuar.")
+        self._tip(b_exportar, "Gera o CSV mensal do trabalho escolhido, sem abrir o ERP.")
+        self._tip(
+            chk_modo,
+            "Modo trabalho: o robô só pede o mouse/teclado quando vai preparar "
+            "os dias. Antes, aparece um aviso com contagem regressiva e botão "
+            "Prorrogar. Enquanto o ERP só está salvando, o computador é seu.",
+        )
+        self._tip(
+            self.btn_continuar,
+            "Processa os próximos dias PENDENTE/FALHA do trabalho escolhido, "
+            "respeitando o lote. Antes, confere os dias já OK contra os XMLs; "
+            "se faltar arquivo, a rodada para.",
+        )
+        self._tip(
+            self.btn_retentar,
+            "Processa SOMENTE os dias em FALHA do trabalho escolhido. "
+            "Use quando o download anterior terminou com falhas: elas voltam "
+            "para a fila e são refeitas no ERP. Não valida o acervo antes.",
+        )
+        self._tip(
+            self.btn_reconferir,
+            "Reconfere SOMENTE os dias marcados como SEM REGISTROS. Use quando "
+            "um dia sem movimento foi marcado por engano (ERP lento): o dia é "
+            "pesquisado de novo e, se tiver registros, é baixado.",
+        )
+        self._tip(
+            self.btn_suspeitos,
+            "Procura dias marcados SEM REGISTROS (ou FALHA) que na verdade "
+            "tem XML no acervo — o que acontece quando o ERP perde a conexão e "
+            "a pesquisa volta vazia. Mostra a lista e, se você confirmar, "
+            "devolve esses dias para PENDENTE para baixar de novo. Nada é "
+            "apagado.",
+        )
+        self._tip(
+            chk_validar,
+            "Ligado: antes de continuar, os dias já OK são validados e a rodada "
+            "para se faltar arquivo. Desligado: continua sem validar (equivale "
+            "a --sem-conferir).",
+        )
+        self._tip(
+            chk_foco,
+            "Traz o painel para a frente enquanto o ERP está salvando. "
+            "Desligado no modo trabalho (o computador fica com você).",
+        )
+        self._tip(spin_aviso, "Quanto tempo o aviso conta antes de o robô começar.")
+        self._tip(
+            self.btn_parar,
+            "Encerra o processo. O save em andamento no ERP pode continuar; "
+            "o staging e o trabalho retomam na próxima rodada.",
+        )
+        self._tip(e_de, "Data inicial do trabalho (dd/mm/aaaa).")
+        self._tip(e_ate, "Data final do trabalho (dd/mm/aaaa).")
+        self._tip(
+            chk_novo,
+            "Cria um JSON novo para o período, mesmo que já exista um. "
+            "Com uma Base diferente, o nome do JSON também muda.",
+        )
+        self._tip(
+            self.btn_periodo,
+            "Cria um trabalho novo para o período ou continua o existente. "
+            "Para outra base, mude a Base em Configurações.",
+        )
+
+    # ---- aba 2: configuracoes e ferramentas -----------------------------
+    def _montar_aba_ferramentas(self, pai) -> None:
+        pai.columnconfigure(0, weight=1)
+        pai.rowconfigure(2, weight=1)
+
+        # --- Configuracao ---
+        cfg = tb.Labelframe(pai, text=" Configuração ", padding=(10, 6))
+        cfg.grid(row=0, column=0, sticky="ew")
+        cfg.columnconfigure(1, weight=1)
+
+        tb.Label(cfg, text="Base").grid(row=0, column=0, sticky="w")
+        e_base = tb.Entry(cfg, textvariable=self.base_var, width=24)
+        e_base.grid(row=0, column=1, sticky="w", padx=(4, 16))
+
+        abas_lf = tb.Frame(cfg)
+        abas_lf.grid(row=0, column=2, sticky="e")
+        tb.Label(abas_lf, text="Abas").pack(side="left")
+        spin_abas = tb.Spinbox(abas_lf, from_=1, to=8, width=4,
+                               textvariable=self.abas_var)
+        spin_abas.pack(side="left", padx=(4, 14))
+
+        lote_lf = tb.Frame(cfg)
+        lote_lf.grid(row=0, column=3, sticky="e")
+        tb.Label(lote_lf, text="Lote").pack(side="left")
+        spin_lote = tb.Spinbox(lote_lf, from_=0, to=365, width=5,
+                               textvariable=self.lote_var)
+        spin_lote.pack(side="left", padx=(4, 4))
+        tb.Label(lote_lf, text="0 = todos", style="Dica.TLabel",
+                 bootstyle="secondary").pack(side="left")
+
+        bloco_lf = tb.Frame(cfg)
+        bloco_lf.grid(row=0, column=4, sticky="e", padx=(14, 0))
+        tb.Label(bloco_lf, text="Baixar em").pack(side="left")
+        combo_bloco = tb.Combobox(
+            bloco_lf, textvariable=self.bloco_var, state="readonly", width=14,
+            values=[rotulo for rotulo, _modo in BLOCO_OPCOES],
+        )
+        combo_bloco.pack(side="left", padx=(4, 0))
+
+        tb.Label(cfg, text="Pasta XML").grid(row=1, column=0, sticky="w",
+                                             pady=(8, 0))
+        e_pasta = tb.Entry(cfg, textvariable=self.pasta_var)
+        e_pasta.grid(row=1, column=1, columnspan=2, sticky="ew",
+                     padx=(4, 8), pady=(8, 0))
+        b_pasta = tb.Button(cfg, text="Procurar", command=self._procurar_pasta)
+        b_pasta.grid(row=1, column=3, sticky="ew", pady=(8, 0))
+
+        acoes_cfg = tb.Frame(cfg)
+        acoes_cfg.grid(row=2, column=0, columnspan=5, sticky="ew", pady=(8, 0))
+        acoes_cfg.columnconfigure(1, weight=1)
+        b_salvar = tb.Button(
+            acoes_cfg, text="Salvar Configuração", command=self._salvar_cfg_click,
+            bootstyle="primary",
+        )
+        b_salvar.grid(row=0, column=0, sticky="w")
+        chk_log = tb.Checkbutton(
+            acoes_cfg, text="Gerar log detalhado",
+            variable=self.log_detalhado_var, bootstyle="round-toggle",
+        )
+        chk_log.grid(row=0, column=1, sticky="w", padx=(18, 0))
+        b_avancado = tb.Button(acoes_cfg, text="Avançado (config.json)",
+                               command=self._abrir_config)
+        b_avancado.grid(row=0, column=2, sticky="e")
+
+        tb.Label(acoes_cfg, textvariable=self.dica_var, style="Dica.TLabel",
+                 bootstyle="secondary").grid(row=1, column=0, columnspan=3,
+                                             sticky="w", pady=(6, 0))
+
+        for campo in (e_base, spin_abas, spin_lote, e_pasta, combo_bloco,
+                      chk_log):
+            self._travar(campo)
+        for botao in (b_pasta, b_salvar, b_avancado):
+            self._ocultar(botao)
+
+        self._tip(e_base, "Base = nome da empresa/banco que aparece no título do ERP. "
+                          "Para outra base, mude aqui e crie um novo trabalho.")
+        self._tip(spin_abas, "Quantas abas do Processamento rodam juntas. "
+                             "5 foi o melhor resultado medido (~3,7x uma aba).")
+        self._tip(spin_lote, "Dias por rodada. 0 = todos os dias pendentes do trabalho.")
+        self._tip(
+            combo_bloco,
+            "Tamanho do bloco de download. No modo Dia a dia o ERP é "
+            "pesquisado e salvo um dia por vez. Em 7/15/Mês o robô pesquisa o "
+            "intervalo inteiro, salva tudo numa tacada e separa os XMLs por dia "
+            "ao final — bem mais rápido. Se um bloco não fechar, os dias ficam "
+            "em FALHA e podem ser refeitos em Dia a dia.",
+        )
+        self._tip(
+            chk_log,
+            "Ligado: grava todos os detalhes no arquivo de log. Desligado: o "
+            "arquivo recebe só avisos, erros e o resumo da rodada (a janela "
+            "continua mostrando o andamento normal).",
+        )
+        self._tip(e_pasta, "Pasta final do acervo. O staging fica na pasta pai, em _tmp_baixador.")
+        self._tip(b_pasta, "Escolher a pasta final dos XMLs.")
+        self._tip(b_salvar, "Grava base, abas, lote e pasta no config.json.")
+
+        self.abas_var.trace_add("write", lambda *_: self._atualizar_dica())
+        self.lote_var.trace_add("write", lambda *_: self._atualizar_dica())
+        self.bloco_var.trace_add("write", lambda *_: self._atualizar_dica())
+
+        # --- Ferramentas de manutencao ---
+        fer = tb.Labelframe(pai, text=" Ferramentas de manutenção ",
+                            padding=(10, 6))
+        fer.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        for col in (1, 2):
+            fer.columnconfigure(col, weight=1)
+
+        teste = tb.Frame(fer)
+        teste.grid(row=0, column=0, columnspan=3, sticky="ew")
+        tb.Label(teste, text="Testar automação:").pack(side="left")
+        e_teste = tb.Entry(teste, textvariable=self.teste_var, width=11)
+        e_teste.pack(side="left", padx=4)
+        self.btn_teste = tb.Button(
+            teste, text="Testar automação", command=self._testar,
+            bootstyle="info-outline",
+        )
+        self.btn_teste.pack(side="left")
+        tb.Label(
+            teste, text="Não salva XML; só marca e desmarca.",
+            style="Dica.TLabel", bootstyle="secondary",
+        ).pack(side="left", padx=8)
+
+        self.btn_conferir = tb.Button(
+            fer, text="Validar trabalho", command=self._conferir,
+        )
+        self.btn_conferir.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        self.btn_contar_erp = tb.Button(
+            fer, text="Conferir no ERP", command=self._conferir_no_erp,
+        )
+        self.btn_contar_erp.grid(row=1, column=1, sticky="ew",
+                                 padx=(8, 0), pady=(8, 0))
+        self.btn_contar = tb.Button(
+            fer, text="Contar acervo", command=self._contar_acervo,
+        )
+        self.btn_contar.grid(row=1, column=2, sticky="ew",
+                             padx=(8, 0), pady=(8, 0))
+
+        b_diag = tb.Button(fer, text="Diagnóstico", command=self._diagnostico)
+        b_diag.grid(row=2, column=0, sticky="ew", pady=(8, 0))
+        b_abrir_pasta = tb.Button(fer, text="Abrir pasta XML",
+                                  command=self._abrir_pasta)
+        b_abrir_pasta.grid(row=2, column=1, sticky="ew",
+                           padx=(8, 0), pady=(8, 0))
+        b_abrir_logs = tb.Button(fer, text="Abrir logs", command=self._abrir_logs)
+        b_abrir_logs.grid(row=2, column=2, sticky="ew",
+                          padx=(8, 0), pady=(8, 0))
+
+        # --- Atualizacoes ---
+        atu = tb.Labelframe(
+            fer, text=" Atualizações (GitHub Releases) ", padding=(10, 6),
+        )
+        atu.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        atu.columnconfigure(1, weight=1)
+
+        tb.Label(atu, text="Repositório").grid(row=0, column=0, sticky="w")
+        e_repo = tb.Entry(atu, textvariable=self.repo_var)
+        e_repo.grid(row=0, column=1, sticky="ew", padx=(6, 8))
+        self.btn_atualizar = tb.Button(
+            atu, text="Verificar atualizações", command=self._verificar_atualizacao,
+            bootstyle="primary-outline",
+        )
+        self.btn_atualizar.grid(row=0, column=2, sticky="e")
+
+        linha_atu = tb.Frame(atu)
+        linha_atu.grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        chk_auto = tb.Checkbutton(
+            linha_atu, text="Verificar sozinho ao abrir",
+            variable=self.atu_auto_var, bootstyle="round-toggle",
+        )
+        chk_auto.pack(side="left")
+        tb.Label(linha_atu, text="Canal:", style="Dica.TLabel",
+                 bootstyle="secondary").pack(side="left", padx=(14, 4))
+        self.combo_canal = tb.Combobox(
+            linha_atu, textvariable=self.atu_canal_var, state="readonly",
+            width=10, values=["estavel", "pre"],
+        )
+        self.combo_canal.pack(side="left")
+        tb.Label(
+            linha_atu,
+            text=f"  versão instalada: {VERSAO_APP}",
+            style="Dica.TLabel", bootstyle="secondary",
+        ).pack(side="left", padx=(12, 0))
+
+        self.atu_status = tb.Label(
+            atu, text="", style="Dica.TLabel", bootstyle="secondary",
+            wraplength=820, justify="left",
+        )
+        self.atu_status.grid(row=2, column=0, columnspan=3, sticky="w",
+                             pady=(6, 0))
+
+        for botao in (self.btn_teste, self.btn_conferir, self.btn_contar,
+                      self.btn_contar_erp, b_diag, b_abrir_pasta, b_abrir_logs,
+                      teste):
+            self._ocultar(botao)
+        self._travar(e_repo)
+        self._travar(e_teste)
+        self._tip(
+            e_repo,
+            "Repositório do GitHub onde ficam as releases, no formato "
+            "dono/repositorio (ex.: minhaconta/baixador-xml). O programa "
+            "compara a versão publicada lá com a instalada aqui.",
+        )
+        self._tip(
+            self.btn_atualizar,
+            "Consulta a última release no GitHub e, se houver uma versão mais "
+            "nova, pergunta se quer baixar e atualizar agora. A troca é só do "
+            "BaixadorXML.exe: config, trabalhos, manifestos e XMLs não são "
+            "tocados.",
+        )
+        self._tip(
+            chk_auto,
+            "Ao abrir o painel, consulta o GitHub (no máximo uma vez por dia) e "
+            "avisa se houver versão nova. Nunca instala sem você confirmar.",
+        )
+
+        self._tip(
+            self.btn_contar,
+            "Conta os XMLs que existem de verdade na pasta, pela data de "
+            "emissão dentro de cada XML (não pelo manifesto), e compara dia a "
+            "dia com os registros do trabalho.",
+        )
+        self._tip(
+            self.btn_contar_erp,
+            "Pergunta ao próprio ERP quantos registros existem em cada dia do "
+            "período (pesquisa, marca e desmarca — não salva XML) e compara "
+            "com o trabalho.",
+        )
+        self._tip(
+            self.btn_conferir,
+            "Valida SOMENTE o trabalho escolhido: compara os dias OK com os "
+            "XMLs, gera índice/CSV e diz se pode continuar.",
+        )
+        self._tip(b_abrir_pasta, "Abre a pasta final dos XMLs no Explorer.")
+        self._tip(b_abrir_logs, "Abre a pasta de logs (automação e painel).")
+        self._tip(b_diag, "Gera um ZIP com logs, estado, trabalho e log do ERP.")
+        self._tip(e_teste, "Dia do teste (dd/mm/aaaa).")
+        self._tip(
+            self.btn_teste,
+            "Abre o ERP, pesquisa e marca o dia, mas NÃO salva XML nem altera "
+            "o trabalho. Serve para conferir a automação.",
+        )
+        self._tip(
+            fer,
+            "Somente leitura: Validar trabalho, Conferir no ERP e Contar "
+            "acervo não alteram o trabalho nem o acervo.",
+        )
+
+    # ---- log ------------------------------------------------------------
+    def _area_log(self, raiz) -> None:
+        quadro = tb.Labelframe(raiz, text=" Log ", padding=(8, 4))
+        quadro.grid(row=2, column=0, sticky="nsew", padx=16, pady=(0, 10))
+        quadro.rowconfigure(1, weight=1)
+        quadro.columnconfigure(0, weight=1)
+
+        barra = tb.Frame(quadro)
+        barra.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        barra.columnconfigure(0, weight=1)
+        tb.Label(barra, text="Saída da execução", style="Dica.TLabel",
+                 bootstyle="secondary").grid(row=0, column=0, sticky="w")
+        b_limpar = tb.Button(
+            barra, text="Limpar log", command=self._limpar_log,
+            bootstyle="secondary-link",
+        )
+        b_limpar.grid(row=0, column=1, sticky="e")
+
+        fundo = "#0f172a" if not TEMA_ESCURO else "#0b1220"
+        self.log = tk.Text(
+            quadro, height=8, width=40, wrap="none", state="disabled",
+            bg=fundo, fg="#e5e7eb", insertbackground="#e5e7eb",
+            selectbackground="#334155", font=("Consolas", 9),
+            relief="flat", padx=8, pady=6, borderwidth=0,
+        )
+        self.log.grid(row=1, column=0, sticky="nsew")
+        sb = tb.Scrollbar(quadro, orient="vertical", command=self.log.yview,
+                          bootstyle="secondary-round")
+        sb.grid(row=1, column=1, sticky="ns")
+        self.log.configure(yscrollcommand=sb.set)
+        # Cores por nivel (mesmos marcadores do log de automacao).
+        self.log.tag_configure("info", foreground="#e5e7eb")
+        self.log.tag_configure("sucesso", foreground="#4ade80")
+        self.log.tag_configure("aviso", foreground="#fbbf24")
+        self.log.tag_configure("erro", foreground="#f87171")
+        self._tip(b_limpar, "Limpa apenas o log desta janela; os arquivos de log continuam.")
+
+    # ---- apresentacao do status/progresso -------------------------------
+    def _status_badge_atualizado(self, *_args) -> None:
+        """Reflete o status_var no badge do cabecalho (somente visual)."""
+        badge = getattr(self, "status_badge", None)
+        if badge is None:
+            return
+        texto = " ".join((self.status_var.get() or "Pronto.").split())
+        limite = 60
+        curto = texto if len(texto) <= limite else texto[:limite - 1].rstrip() + "…"
+        self.status_curto_var.set(curto or "Pronto.")
+        nl = bx.norm_text(texto)
+        estilo = "inverse-info"
+        if any(x in nl for x in ("erro", "falha", "falhou", "travad")):
+            estilo = "inverse-danger"
+        elif any(x in nl for x in ("atencao", "aviso", "administrador", "bloquead")):
+            estilo = "inverse-warning"
+        elif any(x in nl for x in ("conclu", "pronto", "salv", " codigo", "ok")):
+            estilo = "inverse-success"
+        try:
+            badge.configure(bootstyle=estilo)
+        except Exception:
+            pass
+
+    def _atualizar_progresso(self, c: dict, total: int) -> None:
+        """Barra e badges a partir do MESMO dicionario de contagem do trabalho."""
+        ok = c.get(bx.Trabalho.STATUS_OK, 0)
+        pend = c.get(bx.Trabalho.STATUS_PENDENTE, 0)
+        falhas = c.get(bx.Trabalho.STATUS_FALHA, 0)
+        abortados = c.get(bx.Trabalho.STATUS_ABORTADO, 0)
+        sem = c.get(bx.Trabalho.STATUS_SEM, 0)
+        ja = c.get(bx.Trabalho.STATUS_JA, 0)
+        concluidos = ok + sem + ja
+        pct = (concluidos / total * 100.0) if total else 0.0
+        pct = max(0.0, min(100.0, pct))
+        self.progresso_var.set(pct)
+        self.pct_var.set(
+            f"{pct:.0f}%  ({concluidos}/{total} dias)" if total else "—"
+        )
+        valores = (
+            ("total", "Total", total),
+            ("ok", "OK", ok),
+            ("pend", "Pendentes", pend),
+            ("falha", "Falhas", falhas),
+            ("abort", "Abortados", abortados),
+            ("sem", "Sem Registros", sem),
+        )
+        for chave, rotulo, valor in valores:
+            lbl = self._badges.get(chave)
+            if lbl is not None:
+                try:
+                    lbl.configure(text=f"{rotulo} {valor}")
+                except Exception:
+                    pass
+
+    def _progresso_vazio(self) -> None:
+        self.progresso_var.set(0.0)
+        self.pct_var.set("—")
+        for chave, rotulo in (
+            ("total", "Total"), ("ok", "OK"), ("pend", "Pendentes"),
+            ("falha", "Falhas"), ("abort", "Abortados"),
+            ("sem", "Sem Registros"),
+        ):
+            lbl = self._badges.get(chave)
+            if lbl is not None:
+                try:
+                    lbl.configure(text=f"{rotulo} 0")
+                except Exception:
+                    pass
+
+    # ---- configuracao ---------------------------------------------------
+    def _atualizar_dica(self) -> None:
+        try:
+            abas = int(self.abas_var.get())
+            lote = int(self.lote_var.get())
+        except Exception:
+            return
+        abas = max(1, min(8, abas))
+        lote = max(0, lote)
+        taxa = TAXA_ESTIMADA.get(abas, 1.85 + 0.05 * max(0, abas - 5))
+        if lote:
+            horas = lote * 1800 / max(taxa, 0.1) / 3600
+            tempo = f"~{horas:.1f} h para {lote} dia(s)"
+        else:
+            tempo = "todos os dias pendentes"
+        self.dica_var.set(
+            f"{abas} aba(s)  ·  {tempo} (estimativa)  ·  "
+            f"bloco: {self.bloco_var.get()}"
+        )
+
+    def _salvar_cfg(self) -> bool:
+        try:
+            abas = int(self.abas_var.get())
+            lote = int(self.lote_var.get())
+        except Exception:
+            messagebox.showerror("Configuração", "Abas e lote precisam ser números.")
+            return False
+        if not 1 <= abas <= 8:
+            messagebox.showerror("Configuração", "Use de 1 a 8 abas.")
+            return False
+        if lote < 0:
+            messagebox.showerror(
+                "Configuração", "O lote não pode ser negativo (0 = todos)."
+            )
+            return False
+        pasta = self.pasta_var.get().strip()
+        if not pasta:
+            messagebox.showerror("Configuração", "Informe a pasta dos XMLs.")
+            return False
+        # Aceita "~", %USERPROFILE% e caminho copiado de outra maquina.
+        pasta_path = bx.expandir_caminho(pasta)
+        try:
+            pasta_path.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            messagebox.showerror(
+                "Configuração", f"Não consegui criar a pasta:\n{exc}"
+            )
+            return False
+        self.pasta_var.set(str(pasta_path))
+
+        cfg = bx.Config.load()
+        cfg.base = self.base_var.get().strip() or "redenovoposto"
+        cfg.pasta_xml = pasta_path
+        cfg.abas = abas
+        cfg.limite_periodo = lote
+        cfg.limite_pendentes = lote
+        cfg.bloco_modo = MODO_POR_ROTULO.get(
+            self.bloco_var.get(), bx.normalizar_bloco(self.bloco_var.get())
+        )
+        cfg.log_detalhado = bool(self.log_detalhado_var.get())
+        cfg.conferir_antes_continuar = bool(self.validar_var.get())
+        cfg.modo_trabalho = bool(self.modo_trabalho_var.get())
+        try:
+            minutos = max(1, min(30, int(self.aviso_var.get())))
+        except Exception:
+            minutos = 1
+        cfg.modo_trabalho_aviso = minutos * 60
+        cfg.atualizacao_repo = self.repo_var.get().strip()
+        cfg.atualizacao_auto = bool(self.atu_auto_var.get())
+        cfg.atualizacao_canal = self.atu_canal_var.get().strip() or "estavel"
+        try:
+            cfg.save()
+        except Exception as exc:
+            messagebox.showerror(
+                "Configuração", f"Não consegui salvar o config.json:\n{exc}"
+            )
+            return False
+        self.cfg = cfg
+        self.status_var.set("Configuração salva em config.json.")
+        return True
+
+    def _salvar_cfg_click(self) -> None:
+        if self._salvar_cfg():
+            self._atualizar_dica()
+
+    def _alternar_modo_trabalho(self, salvar: bool = True) -> None:
+        """Liga/desliga o modo trabalho e explica o estado atual na tela."""
+        ligado = bool(self.modo_trabalho_var.get())
+        try:
+            minutos = max(1, min(30, int(self.aviso_var.get())))
+        except Exception:
+            minutos = 1
+            self.aviso_var.set(1)
+        if ligado:
+            self.lbl_modo.configure(
+                text=(
+                    f"LIGADO — o robô só assume o PC quando vai preparar dias. "
+                    f"Aviso de {minutos} min com Prorrogar. Enquanto o ERP "
+                    "salva, você usa o computador."
+                ),
+                bootstyle="success",
+            )
+        else:
+            self.lbl_modo.configure(
+                text=(
+                    "desligado — o robô assume o mouse/teclado direto "
+                    "(comportamento antigo)."
+                ),
+                bootstyle="secondary",
+            )
+        # No modo trabalho o painel nao fica roubando o foco: o operador esta
+        # usando o PC. A caixa "Manter painel em foco" deixa de fazer sentido.
+        try:
+            if ligado and self.foco_var.get():
+                self.foco_var.set(False)
+        except Exception:
+            pass
+        try:
+            self._estilo_modo()
+        except Exception:
+            pass
+        # Grava a escolha na hora: a proxima execucao ja comeca como o operador
+        # deixou (o _rodar tambem salva antes de disparar).
+        if not salvar:
+            return
+        try:
+            cfg = bx.Config.load()
+            cfg.modo_trabalho = ligado
+            cfg.modo_trabalho_aviso = minutos * 60
+            cfg.save()
+        except Exception:
+            pass
+
+    def _estilo_modo(self) -> None:
+        """Deixa o aviso visual do modo trabalho coerente com o estado."""
+        ligado = bool(self.modo_trabalho_var.get())
+        try:
+            self.modo_lf.configure(
+                bootstyle="warning" if ligado else "secondary"
+            )
+        except Exception:
+            pass
+
+    def _procurar_pasta(self) -> None:
+        pasta = filedialog.askdirectory(initialdir=self.pasta_var.get() or str(APP_DIR))
+        if pasta:
+            self.pasta_var.set(pasta)
+
+    def _abrir_config(self) -> None:
+        try:
+            os.startfile(str(bx.CONFIG_PATH))
+        except OSError as exc:
+            messagebox.showerror("Config", f"Não consegui abrir o config.json:\n{exc}")
+
+    # ---- trabalhos ------------------------------------------------------
+    def _refresh_trabalhos(self) -> None:
+        try:
+            self.trabalhos = bx.Trabalho.listar()
+        except Exception as exc:
+            self.trabalhos = []
+            self.status_var.set(f"Não consegui listar trabalhos: {exc}")
+        nomes = [t.json_path.name for t in self.trabalhos]
+        self.combo["values"] = nomes
+        if nomes:
+            atual = self.trabalho_var.get()
+            if atual not in nomes:
+                self.trabalho_var.set(nomes[0])
+            self._mostrar_trabalho()
+        else:
+            self.trabalho_var.set("")
+            self.info.configure(text="Nenhum trabalho em trabalhos/.")
+            self._progresso_vazio()
+
+    def _trabalho_atual(self):
+        nome = self.trabalho_var.get()
+        for t in self.trabalhos:
+            if t.json_path.name == nome:
+                return t
+        return None
+
+    def _mostrar_trabalho(self) -> None:
+        t = self._trabalho_atual()
+        if t is None:
+            self.info.configure(text="")
+            self._progresso_vazio()
+            return
+        base = str(t.data.get("base") or "?")
+        c = t.contagem()
+        total = sum(c.values())
+        self.info.configure(
+            text=(
+                f"Base: {base}  ·  {bx.fmt_date(t.inicio())} a "
+                f"{bx.fmt_date(t.fim())}  ·  {t.json_path.name}"
+            )
+        )
+        # Barra e badges saem da MESMA contagem usada no texto acima.
+        self._atualizar_progresso(c, total)
+
+    # ---- execucao -------------------------------------------------------
+    def _preparar_layout(self) -> None:
+        """Guarda como cada botao esta posicionado, para esconder e devolver."""
+        for w in [self.btn_parar, *self._botoes_ocultar]:
+            ger = w.winfo_manager()
+            info: dict = {}
+            if ger == "pack":
+                info = dict(w.pack_info())
+            elif ger == "grid":
+                info = dict(w.grid_info())
+            self._layout[w] = (ger, info)
+            if ger == "pack":
+                pai = str(info.get("in"))
+                if pai not in self._ordem:
+                    self._ordem[pai] = [
+                        (s, dict(s.pack_info())) for s in info["in"].pack_slaves()
+                    ]
+
+    def _esconder_controle(self, widget) -> None:
+        ger, _info = self._layout.get(widget, ("", {}))
+        try:
+            if ger == "grid":
+                widget.grid_remove()
+            elif ger == "pack":
+                widget.pack_forget()
+            else:  # ainda nao mapeado: esconde pelo gerenciador atual
+                ger = widget.winfo_manager()
+                if ger == "grid":
+                    widget.grid_remove()
+                elif ger == "pack":
+                    widget.pack_forget()
+        except Exception:
+            pass
+
+    def _mostrar_controle(self, widget) -> None:
+        ger, info = self._layout.get(widget, ("", {}))
+        try:
+            if ger == "grid":
+                widget.grid(**info)
+            elif ger == "pack":
+                widget.pack(**info)
+        except Exception:
+            pass
+
+    def _restaurar_ordem(self) -> None:
+        """Devolve os irmaos empacotados a ordem original (esq./dir.)."""
+        for _pai, ordem in self._ordem.items():
+            try:
+                for w, _info in ordem:
+                    if w.winfo_manager() == "pack":
+                        w.pack_forget()
+                for w, info in ordem:
+                    if w is self.btn_parar and not self._executando:
+                        continue
+                    if self._executando and w in self._botoes_ocultar:
+                        continue
+                    w.pack(**info)
+            except Exception:
+                pass
+
+    def _posicionar_parar(self, visivel: bool) -> None:
+        """Mostra/esconde o 'Parar' na celula dele do grid (acoes)."""
+        ger, info = self._layout.get(self.btn_parar, ("", {}))
+        try:
+            if ger == "grid" and info:
+                if visivel:
+                    self.btn_parar.grid(**info)
+                else:
+                    self.btn_parar.grid_remove()
+                return
+        except Exception:
+            pass
+        # Fallback (layout antigo com pack).
+        try:
+            if visivel:
+                self.btn_parar.pack(side="right")
+            else:
+                self.btn_parar.pack_forget()
+        except Exception:
+            pass
+
+    def _set_executando(self, rodando: bool) -> None:
+        self._executando = rodando
+        for widget, estado in self._controles:
+            try:
+                widget.configure(state="disabled" if rodando else estado)
+            except Exception:
+                pass
+        for widget in self._botoes_ocultar:
+            if rodando:
+                self._esconder_controle(widget)
+            else:
+                self._mostrar_controle(widget)
+        self.btn_parar.configure(state="normal" if rodando else "disabled")
+        # Durante a execucao o "Parar" e o unico botao que fica na tela; fora
+        # dela some. Sem isso, com o layout em grid, ele nunca aparecia.
+        self._posicionar_parar(rodando)
+        self._restaurar_ordem()
+
+    def _rodar(self, args: list[str], rotulo: str) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            messagebox.showinfo("Baixador XML", "Já existe um processamento em andamento.")
+            return
+        if not self._salvar_cfg():
+            return
+        if os.name == "nt" and not ctypes.windll.shell32.IsUserAnAdmin():
+            messagebox.showwarning(
+                "Permissão",
+                "Sem administrador a automação não enxerga o ERP.\n"
+                "Feche e abra pelo painel.bat.",
+            )
+            return
+        # O trabalho pode ter sido criado/alterado; recarrega antes de rodar.
+        self._refresh_trabalhos()
+
+        detalhado = bool(self.log_detalhado_var.get())
+        bx.LOG_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        if detalhado:
+            self.log_path = bx.LOG_DIR / f"painel_{stamp}.log"
+            self.log_temp_path = None
+            self.log_filtrado_path = None
+        else:
+            # Saida completa so para a tela (temporario); em logs/ fica apenas
+            # o que for aviso/erro.
+            try:
+                fd, temp = tempfile.mkstemp(
+                    prefix="baixador_painel_", suffix=".log"
+                )
+                os.close(fd)
+                self.log_path = Path(temp)
+                self.log_temp_path = self.log_path
+                self.log_filtrado_path = bx.LOG_DIR / f"painel_{stamp}.log"
+            except OSError:
+                # Sem temp gravavel: mantem o log completo (melhor que perder).
+                self.log_path = bx.LOG_DIR / f"painel_{stamp}.log"
+                self.log_temp_path = None
+                self.log_filtrado_path = None
+        self.status_path = bx.LOG_DIR / f"painel_status_{stamp}.json"
+        try:
+            self.status_path.write_text(
+                json.dumps({"estado": "iniciando", "texto": rotulo},
+                           ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except OSError:
+            self.status_path = None
+        self._ultimo_estado = "iniciando"
+        self._ultimo_foco = 0.0
+        try:
+            self.log_fh = open(self.log_path, "w", encoding="utf-8", buffering=1)
+        except OSError as exc:
+            messagebox.showerror("Log", f"Não consegui criar o log:\n{exc}")
+            return
+        self.log_fh.write(f"$ python baixar_xml.py {' '.join(args)}\n")
+        self.log_fh.flush()
+
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        if self.status_path is not None:
+            env["BAIXADOR_PAINEL_STATUS"] = str(self.status_path)
+        if self.modo_trabalho_var.get():
+            # O subprocesso recebe a flag abaixo; nada de roubar o foco.
+            if "--modo-trabalho" not in args:
+                args = [*args, "--modo-trabalho"]
+        modo_bloco = MODO_POR_ROTULO.get(
+            self.bloco_var.get(), bx.normalizar_bloco(self.bloco_var.get())
+        )
+        if "--bloco" not in args:
+            args = [*args, "--bloco", modo_bloco]
+        if not detalhado and "--log-resumido" not in args:
+            args = [*args, "--log-resumido"]
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        if getattr(sys, "frozen", False):
+            comando = [sys.executable, *args]
+        else:
+            comando = [sys.executable, "-u", str(APP_DIR / "baixar_xml.py"), *args]
+        try:
+            self.proc = subprocess.Popen(
+                comando,
+                cwd=str(APP_DIR),
+                stdin=subprocess.DEVNULL,
+                stdout=self.log_fh,
+                stderr=subprocess.STDOUT,
+                env=env,
+                creationflags=flags,
+            )
+        except Exception as exc:
+            messagebox.showerror("Execução", f"Não consegui iniciar:\n{exc}")
+            self.log_fh.close()
+            self.log_fh = None
+            return
+
+        self.log_pos = 0
+        self.ultima_linha = ""
+        self.ultimo_args = list(args)
+        self.ultimo_rotulo = rotulo
+        self._limpar_log()
+        self._set_executando(True)
+        # Zera a linha da rodada anterior antes de comecar (o CLI publica de novo).
+        try:
+            self.rodada_var.set(0.0)
+            self.rodada_pct_var.set("0/0 da rodada")
+            self.rodada_lbl.configure(text="Preparando a rodada...")
+            self._mostrar_rodada(True)
+        except Exception:
+            pass
+        self.status_var.set(f"Executando: {rotulo}")
+        self.raiz.title(f"Painel XML | {rotulo}")
+        self._poll_log()
+        self.raiz.after(400, self._poll_status)
+
+    def _tag_linha(self, linha: str) -> str:
+        """Nivel da linha do log (mesmos marcadores do log de automacao)."""
+        nl = bx.norm_text(linha)
+        if "[erro]" in nl or "traceback" in nl or "|error|" in nl:
+            return "erro"
+        if "[aviso]" in nl or "|warn|" in nl:
+            return "aviso"
+        if "[ok]" in nl:
+            return "sucesso"
+        return "info"
+
+    def _inserir_log(self, dados: str) -> None:
+        """Insere no console mantendo o texto e colorindo por nivel."""
+        self.log.configure(state="normal")
+        for linha in dados.splitlines(keepends=True):
+            self.log.insert("end", linha, (self._tag_linha(linha),))
+        self.log.see("end")
+        self.log.configure(state="disabled")
+        linhas = int(self.log.index("end-1c").split(".")[0])
+        if linhas > 6000:
+            self.log.configure(state="normal")
+            self.log.delete("1.0", f"{linhas - 5000}.0")
+            self.log.configure(state="disabled")
+
+    def _gravar_log_filtrado(self, dados: str) -> None:
+        """Com log detalhado desligado, grava em logs/ so avisos/erros."""
+        if self.log_filtrado_path is None:
+            return
+        linhas = [
+            linha for linha in dados.splitlines(keepends=True)
+            if self._tag_linha(linha) != "info"
+        ]
+        if not linhas:
+            return
+        try:
+            self.log_filtrado_path.parent.mkdir(parents=True, exist_ok=True)
+            novo = not self.log_filtrado_path.exists()
+            with open(self.log_filtrado_path, "a", encoding="utf-8") as f:
+                if novo:
+                    f.write(
+                        "$ python baixar_xml.py "
+                        f"{' '.join(self.ultimo_args)} "
+                        "(log resumido: avisos/erros)\n"
+                    )
+                f.writelines(linhas)
+        except OSError:
+            pass
+
+    def _limpar_log_temp(self) -> None:
+        if self.log_temp_path is not None:
+            try:
+                self.log_temp_path.unlink()
+            except OSError:
+                pass
+            self.log_temp_path = None
+
+    def _poll_log(self) -> None:
+        if self.log_path and self.log_path.exists():
+            try:
+                with open(self.log_path, "r", encoding="utf-8", errors="replace") as f:
+                    f.seek(self.log_pos)
+                    dados = f.read()
+                    self.log_pos = f.tell()
+            except OSError:
+                dados = ""
+            if dados:
+                self._inserir_log(dados)
+                self._gravar_log_filtrado(dados)
+                ultimas = [l for l in dados.splitlines() if l.strip()]
+                if ultimas:
+                    self.ultima_linha = ultimas[-1][:160]
+                    self.status_var.set(self.ultima_linha)
+
+        if self.proc is not None:
+            rc = self.proc.poll()
+            if rc is None:
+                self.raiz.after(400, self._poll_log)
+                return
+            self._set_executando(False)
+            # Recarrega o trabalho do disco antes de redesenhar: e o JSON que
+            # o CLI acabou de atualizar (inclusive quando o trabalho e novo).
+            try:
+                self._refresh_trabalhos()
+            except Exception:
+                pass
+            self.raiz.title(TITULO)
+            try:
+                if self.log_fh:
+                    self.log_fh.close()
+            except Exception:
+                pass
+            self.log_fh = None
+            self.proc = None
+            self._limpar_log_temp()
+            try:
+                self._mostrar_rodada(False)
+            except Exception:
+                pass
+            self.rodada_total = 0
+            self.rodada_feitos = 0
+            # O trabalho ja foi recarregado acima: volta a mostrar o total real.
+            try:
+                self._mostrar_trabalho()
+            except Exception:
+                pass
+            self.raiz.after(800, self._refresh_trabalhos)
+            if rc == 3:
+                self.status_var.set("Bloqueado pela conferência do acervo.")
+                if messagebox.askyesno(
+                    "Conferência do acervo",
+                    "A rodada foi bloqueada porque a conferência encontrou "
+                    "problema nos dias já OK.\n\n"
+                    "Clique em 'Validar trabalho' para ver o relatório e "
+                    "refaça o dia indicado.\n\n"
+                    "Deseja continuar SEM validar o acervo desta vez?",
+                ):
+                    args = list(self.ultimo_args)
+                    if "--sem-conferir" not in args:
+                        args.append("--sem-conferir")
+                    self._rodar(
+                        args,
+                        f"{self.ultimo_rotulo} (sem validar)",
+                    )
+            else:
+                self.status_var.set(f"Concluído (código {rc}).")
+
+    def _focar(self) -> None:
+        if not self.foco_var.get():
+            return
+        if self.modo_trabalho_var.get():
+            # Modo trabalho: o operador esta usando o PC. O painel nunca vem
+            # para a frente por conta propria.
+            return
+        root = 0
+        try:
+            u = ctypes.windll.user32
+            u.GetForegroundWindow.restype = ctypes.c_void_p
+            u.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            u.GetAncestor.restype = ctypes.c_void_p
+            root = int(u.GetAncestor(ctypes.c_void_p(self.raiz.winfo_id()), 2) or 0)
+            fg = int(u.GetForegroundWindow() or 0)
+            if root and root == fg:
+                self._ultimo_foco = time.monotonic()
+                return
+        except Exception:
+            pass
+        try:
+            if root:
+                try:
+                    bx.ERP._config_api()
+                except Exception:
+                    pass
+                bx.ERP.trazer_para_frente(root)
+            else:
+                self.raiz.deiconify()
+                self.raiz.lift()
+                self.raiz.focus_force()
+        except Exception:
+            try:
+                self.raiz.deiconify()
+                self.raiz.lift()
+                self.raiz.focus_force()
+            except Exception:
+                pass
+        self._ultimo_foco = time.monotonic()
+
+    def _poll_status(self) -> None:
+        if self.status_path is not None and self.status_path.exists():
+            try:
+                dados = json.loads(self.status_path.read_text(encoding="utf-8"))
+            except Exception:
+                dados = {}
+            estado = str(dados.get("estado") or "")
+            texto = str(dados.get("texto") or "")
+            if texto:
+                self.status_var.set(texto)
+            # Progresso da rodada em andamento (dias feitos + abas). Sem isso a
+            # barra e os badges so mudavam quando a rodada terminava e um
+            # trabalho novo nao mostrava que estava rodando.
+            self._aplicar_progresso_rodada(dados.get("progresso"))
+            if estado and estado != self._ultimo_estado:
+                self._ultimo_estado = estado
+                if estado in ("salvando", "fim") and not self.modo_trabalho_var.get():
+                    self._focar()
+            if estado == "salvando" and self.foco_var.get():
+                if time.monotonic() - self._ultimo_foco >= 8:
+                    self._focar()
+        if self.proc is not None and self.proc.poll() is None:
+            self.raiz.after(500, self._poll_status)
+        elif self._ultimo_estado and self._ultimo_estado != "fim":
+            self._focar()
+            self._ultimo_estado = "fim"
+
+    def _mostrar_rodada(self, mostrar: bool) -> None:
+        try:
+            if mostrar:
+                self.rodada_lf.grid()
+            else:
+                self.rodada_lf.grid_remove()
+        except Exception:
+            pass
+
+    def _aplicar_progresso_rodada(self, progresso) -> None:
+        """Pinta a linha 'Rodada em andamento' com o que o CLI publica."""
+        if not isinstance(progresso, dict):
+            return
+        try:
+            total = int(progresso.get("total") or 0)
+            feitos = int(progresso.get("concluidos") or 0)
+        except (TypeError, ValueError):
+            total = feitos = 0
+        abas = progresso.get("abas")
+        if not isinstance(abas, list):
+            abas = []
+        if total <= 0 and not abas:
+            return
+        pct = (feitos / total * 100.0) if total > 0 else 0.0
+        pct = max(0.0, min(100.0, pct))
+        self.rodada_var.set(pct)
+        self.rodada_pct_var.set(
+            f"{feitos}/{total} da rodada" if total else "iniciando"
+        )
+        partes = []
+        for item in abas[:8]:
+            if not isinstance(item, dict):
+                continue
+            aba = item.get("aba") or "?"
+            fase = str(item.get("fase") or "")
+            dia = str(item.get("dia") or "")
+            arquivos = item.get("arquivos")
+            marcados = item.get("marcados")
+            rotulo = f"Aba {aba}"
+            if dia:
+                rotulo += f": {dia}"
+            if marcados:
+                rotulo += f" ({marcados} registros)"
+            if arquivos is not None:
+                rotulo += f" — {arquivos} arquivo(s)"
+            elif fase == "livre":
+                rotulo += " — pronto"
+            elif fase == "preparando":
+                rotulo += " — pesquisando no ERP"
+            partes.append(rotulo)
+        texto = "   ·   ".join(partes)
+        if not texto:
+            texto = str(progresso.get("etapa") or "preparando...")
+        self.rodada_lbl.configure(text=texto)
+        self._mostrar_rodada(True)
+
+        # A barra principal tambem acompanha a rodada: antes ela so mudava no
+        # fim, entao um trabalho novo parecia nao estar rodando.
+        if total > 0:
+            self.rodada_total = total
+            self.rodada_feitos = feitos
+            self.progresso_var.set(pct)
+            self.pct_var.set(
+                f"{pct:.0f}%  ({feitos}/{total} desta rodada)"
+            )
+
+    def parar(self) -> None:
+        if self.proc is None or self.proc.poll() is not None:
+            return
+        if not messagebox.askyesno(
+            "Parar",
+            "Encerrar o processamento agora?\n\n"
+            "O save em andamento no ERP pode continuar; o staging e o trabalho "
+            "retomam na próxima rodada. Se ficar 'Salvando', use Abortar no ERP.",
+        ):
+            return
+        self.status_var.set("Parando...")
+        try:
+            self.proc.terminate()
+            self.raiz.after(1500, self._matar_se_preciso)
+        except Exception as exc:
+            self.status_var.set(f"Erro ao parar: {exc}")
+
+    def _matar_se_preciso(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+
+    def fechar(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            if not messagebox.askyesno(
+                "Processamento em andamento",
+                "O processamento está rodando. Parar e fechar o painel?",
+            ):
+                return
+            try:
+                self.proc.terminate()
+            except Exception:
+                pass
+            try:
+                if self.log_fh:
+                    self.log_fh.close()
+            except Exception:
+                pass
+            self._limpar_log_temp()
+            self.raiz.after(300, self.raiz.destroy)
+            return
+        try:
+            if self.log_fh:
+                self.log_fh.close()
+        except Exception:
+            pass
+        self._limpar_log_temp()
+        self.raiz.destroy()
+
+    # ---- acoes ----------------------------------------------------------
+    def _confirmar_inicio(self, titulo: str, detalhes: str) -> bool:
+        abas = max(1, int(self.abas_var.get()))
+        lote = max(0, int(self.lote_var.get()))
+        msg = (
+            f"{DESCRICAO}\n\n"
+            f"{detalhes}\n\n"
+            f"Base: {self.base_var.get().strip() or '?'}\n"
+            f"Abas: {abas} | Lote: {lote or 'todos'}\n"
+            f"Baixar em: {self.bloco_var.get()}\n"
+            f"Log detalhado: {'sim' if self.log_detalhado_var.get() else 'não'}\n"
+            f"Acervo: {self.pasta_var.get().strip()}\n\n"
+        )
+        if self.modo_trabalho_var.get():
+            minutos = max(1, int(self.aviso_var.get() or 1))
+            msg += (
+                "Modo trabalho LIGADO:\n"
+                "• deixe o ERP aberto e logado na base acima;\n"
+                f"• antes de usar o mouse/teclado aparece um aviso de {minutos} "
+                "min, com Prorrogar;\n"
+                "• enquanto o ERP só está salvando, o computador é seu;\n"
+                "• o painel não vem para a frente sozinho;\n"
+                "• se um dia falhar, o staging fica e a próxima rodada retoma.\n\n"
+                "Continuar?"
+            )
+        else:
+            msg += (
+                "Antes de continuar:\n"
+                "• deixe o ERP aberto e logado na base acima;\n"
+                "• não use o mouse/teclado durante a execução;\n"
+                "• o painel fica em foco enquanto o ERP salva; o ERP volta ao foco "
+                "quando precisa clicar;\n"
+                "• se um dia falhar, o staging fica e a próxima rodada retoma.\n\n"
+                "Continuar?"
+            )
+        return messagebox.askyesno(titulo, msg)
+
+    def _continuar(self) -> None:
+        t = self._trabalho_atual()
+        if t is None:
+            messagebox.showinfo("Trabalho", "Escolha um trabalho na lista.")
+            return
+        base_trab = str(t.data.get("base") or "")
+        if base_trab and base_trab != self.base_var.get().strip():
+            self.base_var.set(base_trab)
+            self.status_var.set(f"Usando a base do trabalho: {base_trab}")
+        lote = max(0, int(self.lote_var.get()))
+        pend = t.pendentes()
+        prox = bx.fmt_date(pend[0]) if pend else "-"
+        selecionados = pend[:lote] if lote > 0 else list(pend)
+        if selecionados:
+            faixa = (
+                f"{bx.fmt_date(selecionados[0])} até {bx.fmt_date(selecionados[-1])} "
+                f"({len(selecionados)} dia(s))"
+            )
+        else:
+            faixa = "nenhum"
+        detalhes = (
+            f"Vai continuar o trabalho:\n{t.json_path.name}\n"
+            f"Pendentes: {len(pend)} | próximo: {prox}\n"
+            f"Esta rodada: {faixa}.\n"
+            f"Validação antes de continuar: "
+            f"{'SIM' if self.validar_var.get() else 'NÃO (sem validar)'}.\n"
+            "Dias já OK, sem registros ou já conferidos são pulados automaticamente."
+        )
+        if not self._confirmar_inicio("Continuar trabalho", detalhes):
+            return
+        args = ["--trabalho", str(t.json_path), "--limite", str(lote)]
+        if not self.validar_var.get():
+            args.append("--sem-conferir")
+        self._rodar(
+            args,
+            f"continuar {t.json_path.name} ({lote or 'todos'})",
+        )
+
+    def _retentar_falhas(self) -> None:
+        """Processa SOMENTE os dias em FALHA do trabalho escolhido."""
+        t = self._trabalho_atual()
+        if t is None:
+            messagebox.showinfo("Trabalho", "Escolha um trabalho na lista.")
+            return
+        base_trab = str(t.data.get("base") or "")
+        if base_trab and base_trab != self.base_var.get().strip():
+            self.base_var.set(base_trab)
+            self.status_var.set(f"Usando a base do trabalho: {base_trab}")
+        falhas = t.falhas()
+        if not falhas:
+            messagebox.showinfo(
+                "Retentar falhas",
+                "Nenhum dia em FALHA neste trabalho.\n"
+                "Os dias que ainda faltam estão como PENDENTE; use "
+                "'Continuar trabalho'.",
+            )
+            return
+        lote = max(0, int(self.lote_var.get()))
+        selecionados = falhas[:lote] if lote > 0 else list(falhas)
+        faixa = ", ".join(bx.fmt_date(d) for d in selecionados[:6])
+        if len(selecionados) > 6:
+            faixa += f"... (+{len(selecionados) - 6})"
+        detalhes = (
+            f"Vai RETENTAR somente os dias em FALHA do trabalho:\n"
+            f"{t.json_path.name}\n"
+            f"Falhas no trabalho: {len(falhas)}\n"
+            f"Esta rodada: {len(selecionados)} dia(s) — {faixa}.\n"
+            "Cada dia é refeito por inteiro no ERP (pesquisar, marcar e salvar).\n"
+            "O staging e o manifesto já existentes são aproveitados."
+        )
+        if not self._confirmar_inicio("Retentar falhas", detalhes):
+            return
+        args = ["--trabalho", str(t.json_path), "--falhas",
+                "--limite", str(lote)]
+        self._rodar(
+            args,
+            f"retentar falhas {t.json_path.name} ({lote or 'todas'})",
+        )
+
+    def _reconferir_sem_registros(self) -> None:
+        """Reconfere SOMENTE os dias marcados como SEM REGISTROS."""
+        t = self._trabalho_atual()
+        if t is None:
+            messagebox.showinfo("Trabalho", "Escolha um trabalho na lista.")
+            return
+        base_trab = str(t.data.get("base") or "")
+        if base_trab and base_trab != self.base_var.get().strip():
+            self.base_var.set(base_trab)
+            self.status_var.set(f"Usando a base do trabalho: {base_trab}")
+        sem = t.sem_registros()
+        if not sem:
+            messagebox.showinfo(
+                "Reconferir sem registros",
+                "Nenhum dia marcado como SEM REGISTROS neste trabalho.",
+            )
+            return
+        lote = max(0, int(self.lote_var.get()))
+        selecionados = sem[:lote] if lote > 0 else list(sem)
+        faixa = ", ".join(bx.fmt_date(d) for d in selecionados[:8])
+        if len(selecionados) > 8:
+            faixa += f"... (+{len(selecionados) - 8})"
+        detalhes = (
+            f"Vai RECONFERIR somente os dias marcados como SEM REGISTROS:\n"
+            f"{t.json_path.name}\n"
+            f"Dias sem registros no trabalho: {len(sem)}\n"
+            f"Esta rodada: {len(selecionados)} dia(s) — {faixa}.\n"
+            "Cada dia é pesquisado de novo no ERP. Se tiver registros, é "
+            "baixado normalmente; se continuar zerado, é reconfirmado antes "
+            "de aceitar."
+        )
+        if not self._confirmar_inicio("Reconferir sem registros", detalhes):
+            return
+        args = ["--trabalho", str(t.json_path), "--sem-registros",
+                "--limite", str(lote)]
+        self._rodar(
+            args,
+            f"reconferir sem registros {t.json_path.name} ({lote or 'todos'})",
+        )
+
+    def _contar_acervo(self) -> None:
+        t = self._trabalho_atual()
+        if t is None:
+            messagebox.showinfo("Trabalho", "Escolha um trabalho na lista.")
+            return
+        if not messagebox.askyesno(
+            "Contar acervo",
+            "Vou contar os XMLs da pasta pela data de emissão e comparar com "
+            f"os registros do trabalho:\n{t.json_path.name}\n\n"
+            "É somente leitura (não altera nada). Em acervo grande pode "
+            "demorar.\n\nContinuar?",
+        ):
+            return
+        self.status_var.set("Contando o acervo por data de emissão...")
+        try:
+            cont = bx.conferir_contagem_acervo(self.cfg, None, trabalho=t)
+        except Exception as exc:
+            messagebox.showerror("Contar acervo", f"Falhou:\n{exc}")
+            return
+        detalhes = cont.resumo()
+        if cont.divergencias:
+            linhas = [
+                f"{bx.fmt_date(d)}: JSON {esp} x acervo {nfe} ({nfe - esp:+d})"
+                for d, esp, nfe in cont.divergencias[:25]
+            ]
+            if len(cont.divergencias) > 25:
+                linhas.append(
+                    f"... e mais {len(cont.divergencias) - 25} dia(s)"
+                )
+            detalhes += "\n\nDivergências:\n" + "\n".join(linhas)
+        detalhes += (
+            f"\n\nCSV: {cont.csv}\nResumo: {cont.txt}"
+        )
+        messagebox.showinfo("Contagem do acervo", detalhes)
+        try:
+            os.startfile(str(bx.CONFERENCIAS_DIR))
+        except OSError:
+            pass
+        self.status_var.set("Contagem concluída.")
+
+    def _conferir_no_erp(self) -> None:
+        """Confere no ERP quantos registros existem por dia (somente leitura)."""
+        t = self._trabalho_atual()
+        if t is None:
+            messagebox.showinfo("Trabalho", "Escolha um trabalho na lista.")
+            return
+        lote = max(0, int(self.lote_var.get()))
+        if not messagebox.askyesno(
+            "Conferir no ERP",
+            "Vou pesquisar o período dia a dia no ERP e anotar quantos "
+            "registros o sistema informa em cada dia "
+            "(marcar/desmarcar, sem salvar nada).\n\n"
+            f"Trabalho: {t.json_path.name}\n"
+            f"Dias desta rodada: {lote or 'todos os do período'}\n\n"
+            "O ERP precisa estar aberto e logado. Continuar?",
+        ):
+            return
+        self.rodar_conferencia_erp(str(t.json_path), lote)
+
+    def rodar_conferencia_erp(self, trabalho: str, lote: int) -> None:
+        """Dispara o CLI com as flags certas para a conferência no ERP."""
+        self._rodar(
+            ["--contar", "--erp", "--trabalho", trabalho,
+             "--limite", str(lote)],
+            f"conferir no ERP {Path(trabalho).name} ({lote or 'todos'})",
+        )
+
+    def _periodo(self) -> None:
+        de, ate = self.de_var.get().strip(), self.ate_var.get().strip()
+        for nome, valor in (("Data inicial", de), ("Data final", ate)):
+            try:
+                datetime.strptime(valor, "%d/%m/%Y")
+            except ValueError:
+                messagebox.showerror("Período", f"{nome} inválida. Use dd/mm/aaaa.")
+                return
+        lote = max(0, int(self.lote_var.get()))
+        novo = self.novo_var.get()
+        detalhes = (
+            f"Base: {self.base_var.get().strip() or '?'}\n"
+            f"Período: {de} a {ate}\n"
+        )
+        if novo:
+            detalhes += (
+                "Vai criar um NOVO trabalho JSON para esse período "
+                "(mesmo que já exista um).\n"
+            )
+        else:
+            detalhes += (
+                "Se já existir um trabalho dessa base/período, ele será "
+                "CONTINUADO.\n"
+            )
+        if not self._confirmar_inicio("Criar/continuar período", detalhes):
+            return
+        args = ["--de", de, "--ate", ate, "--limite", str(lote)]
+        if novo:
+            args.append("--novo-trabalho")
+        if not self.validar_var.get():
+            args.append("--sem-conferir")
+        self._rodar(args, f"período {de} a {ate} ({lote or 'todos'})")
+
+    def _testar(self) -> None:
+        data = self.teste_var.get().strip()
+        try:
+            datetime.strptime(data, "%d/%m/%Y")
+        except ValueError:
+            messagebox.showerror("Teste", "Data inválida. Use dd/mm/aaaa.")
+            return
+        detalhes = (
+            f"Teste do dia {data}:\n"
+            "O script abre o ERP, pesquisa e marca o dia, e depois desmarca.\n"
+            "NÃO salva XML e NÃO altera o trabalho.\n"
+            "Serve para conferir a automação antes de baixar de verdade."
+        )
+        if not self._confirmar_inicio("Testar dia", detalhes):
+            return
+        self._rodar(["--teste", "--data", data], f"teste {data}")
+
+    def _exportar(self) -> None:
+        t = self._trabalho_atual()
+        alvo = str(t.json_path) if t is not None else "ultimo"
+        self._rodar(["--exportar", alvo], "exportar mensais")
+
+    def _ajuda(self) -> None:
+        """Janela de ajuda com o texto que antes ficava no topo."""
+        janela = tk.Toplevel(self.raiz)
+        janela.title("Ajuda - Baixador XML")
+        janela.geometry("760x560")
+        janela.minsize(560, 360)
+        janela.transient(self.raiz)
+        try:
+            janela.grab_set()
+        except Exception:
+            pass
+        janela.columnconfigure(0, weight=1)
+        janela.rowconfigure(1, weight=1)
+
+        tb.Label(
+            janela, text="Ajuda do Baixador XML", style="Titulo.TLabel",
+            padding=(12, 10, 12, 4),
+        ).grid(row=0, column=0, sticky="w")
+
+        quadro = tb.Frame(janela, padding=(12, 0, 12, 8))
+        quadro.grid(row=1, column=0, sticky="nsew")
+        quadro.columnconfigure(0, weight=1)
+        quadro.rowconfigure(0, weight=1)
+        texto = tk.Text(
+            quadro, wrap="word", font=("Segoe UI", 9), relief="flat",
+            padx=10, pady=8, borderwidth=0, height=20,
+        )
+        texto.grid(row=0, column=0, sticky="nsew")
+        sb = tb.Scrollbar(quadro, orient="vertical", command=texto.yview,
+                          bootstyle="secondary-round")
+        sb.grid(row=0, column=1, sticky="ns")
+        texto.configure(yscrollcommand=sb.set)
+        texto.insert("1.0", AJUDA)
+        texto.configure(state="disabled")
+
+        rodape = tb.Frame(janela, padding=(12, 0, 12, 12))
+        rodape.grid(row=2, column=0, sticky="ew")
+        tb.Button(rodape, text="Fechar", command=janela.destroy,
+                  bootstyle="secondary").pack(side="right")
+
+    def _abrir_pasta(self) -> None:
+        pasta = bx.expandir_caminho(self.pasta_var.get().strip())
+        try:
+            pasta.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(pasta))
+        except OSError as exc:
+            messagebox.showerror("Pasta", f"Não consegui abrir:\n{exc}")
+
+    def _abrir_logs(self) -> None:
+        try:
+            bx.LOG_DIR.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(bx.LOG_DIR))
+        except OSError as exc:
+            messagebox.showerror("Logs", f"Não consegui abrir:\n{exc}")
+
+    def _conferir(self) -> None:
+        """Auditoria somente leitura dos manifestos contra o acervo."""
+        t = self._trabalho_atual()
+        args = ["--conferir"]
+        if t is not None:
+            args += ["--trabalho", str(t.json_path)]
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        if getattr(sys, "frozen", False):
+            comando = [sys.executable, *args]
+        else:
+            comando = [
+                sys.executable, "-u", str(APP_DIR / "baixar_xml.py"), *args,
+            ]
+        self.raiz.config(cursor="watch")
+        self.status_var.set("Conferindo acervo (somente leitura)...")
+        try:
+            self.raiz.update_idletasks()
+            r = subprocess.run(
+                comando, cwd=str(APP_DIR), capture_output=True, text=True,
+                encoding="utf-8", errors="replace", env=env,
+                creationflags=flags, timeout=900,
+            )
+            texto = (r.stdout or "") + (r.stderr or "")
+            resumo = ""
+            for linha in texto.splitlines():
+                if linha.startswith("Conferencia:"):
+                    resumo = linha.strip()
+            pasta = str(bx.CONFERENCIAS_DIR)
+            if r.returncode == 0:
+                messagebox.showinfo(
+                    "Validação do trabalho",
+                    (resumo or "Validação concluída.")
+                    + "\n\nNenhum problema crítico: pode continuar."
+                    + f"\n\nRelatórios em:\n{pasta}",
+                )
+            else:
+                messagebox.showwarning(
+                    "Validação do trabalho",
+                    (resumo or "A validação encontrou problemas.")
+                    + f"\n\nVeja o resumo e o CSV em:\n{pasta}\n\n"
+                    "A continuação será bloqueada. Se quiser prosseguir mesmo "
+                    "assim, desmarque 'Validar antes de continuar' ou confirme "
+                    "'continuar sem validar' quando o bloqueio aparecer.",
+                )
+            try:
+                os.startfile(pasta)
+            except OSError:
+                pass
+        except Exception as exc:
+            messagebox.showerror(
+                "Validação do trabalho", f"Falha ao validar:\n{exc}"
+            )
+        finally:
+            self.raiz.config(cursor="")
+            self.status_var.set("Pronto.")
+
+    # ---- atualizacao ----------------------------------------------------
+    def _atu_texto(self, texto: str, erro: bool = False) -> None:
+        try:
+            self.atu_status.configure(
+                text=texto, bootstyle="danger" if erro else "secondary"
+            )
+        except Exception:
+            pass
+
+    def _ler_repo(self) -> str:
+        if updater is None:
+            return ""
+        return updater.normalizar_repo(
+            self.repo_var.get().strip()
+            or str(getattr(self.cfg, "atualizacao_repo", "") or "")
+        )
+
+    def _verificar_atualizacao(self, silencioso: bool = False) -> None:
+        """Consulta a release mais nova do GitHub e oferece a atualizacao."""
+        if updater is None:
+            self._atu_texto(
+                "Módulo de atualização indisponível neste build.", erro=True
+            )
+            return
+        if self._atu_verificando:
+            return
+        repo = self._ler_repo()
+        if not repo:
+            self._atu_texto(
+                "Informe o repositório (dono/repositório) para verificar "
+                "atualizações.",
+                erro=True,
+            )
+            if not silencioso:
+                messagebox.showinfo(
+                    "Atualizações",
+                    "Falta configurar o repositório do GitHub.\n\n"
+                    "Em 'Configurações e Ferramentas', seção Atualizações, "
+                    "preencha o campo Repositório no formato "
+                    "dono/repositorio (o mesmo do endereço "
+                    "github.com/dono/repositorio).",
+                )
+            return
+        self._atu_verificando = True
+        canal = self.atu_canal_var.get().strip() or "estavel"
+        self._atu_texto("Consultando o GitHub...")
+        try:
+            self.btn_atualizar.configure(state="disabled")
+        except Exception:
+            pass
+        self.raiz.config(cursor="watch")
+
+        def trabalho() -> None:
+            info = None
+            erro = ""
+            try:
+                info = updater.verificar(repo=repo, canal=canal)
+            except Exception as exc:
+                erro = str(exc)
+            self.raiz.after(
+                0, lambda: self._fim_verificacao(info, erro, silencioso)
+            )
+
+        threading.Thread(target=trabalho, daemon=True).start()
+
+    def _fim_verificacao(self, info, erro: str, silencioso: bool) -> None:
+        self._atu_verificando = False
+        self.raiz.config(cursor="")
+        try:
+            self.btn_atualizar.configure(state="normal")
+        except Exception:
+            pass
+        if erro:
+            self._atu_texto(f"Não consegui verificar: {erro}", erro=True)
+            if not silencioso:
+                messagebox.showwarning("Atualizações", erro)
+            return
+        if info is None:
+            self._atu_texto("Não recebi resposta do GitHub.", erro=True)
+            return
+        self._atu_texto(info.resumo())
+        if not info.tem_nova:
+            if not silencioso:
+                messagebox.showinfo(
+                    "Atualizações",
+                    f"Você está na versão mais nova ({info.atual}).\n\n"
+                    + (f"Última publicação: {info.versao}." if info.versao else ""),
+                )
+            return
+        if not info.url_exe:
+            self._atu_texto(
+                f"Versão {info.versao} publicada, mas sem o BaixadorXML.exe "
+                "anexado. Baixe manualmente pela página da release.",
+                erro=True,
+            )
+            if not silencioso:
+                messagebox.showwarning(
+                    "Atualizações",
+                    f"Saiu a versão {info.versao}, mas a release não tem o "
+                    "BaixadorXML.exe anexado.\n\n"
+                    + (f"Baixe em: {info.pagina}" if info.pagina else ""),
+                )
+            return
+        notas = (info.notas or "").strip()
+        if len(notas) > 1200:
+            notas = notas[:1200] + "..."
+        resposta = messagebox.askyesno(
+            "Atualização disponível",
+            f"Versão {info.versao} disponível "
+            f"(instalada: {info.atual}).\n\n"
+            + (f"Novidades:\n{notas}\n\n" if notas else "")
+            + "Baixar e atualizar agora?\n\n"
+            "O programa fecha, troca o BaixadorXML.exe e abre de novo. "
+            "Config, trabalhos, manifestos e os XMLs não são alterados.",
+        )
+        if resposta:
+            self._baixar_aplicar(info)
+
+    def _baixar_aplicar(self, info) -> None:
+        """Baixa o EXE novo em segundo plano e prepara a troca."""
+        if updater is None:
+            return
+        self._atu_verificando = True
+        self._atu_texto(
+            f"Baixando a versão {info.versao}..."
+        )
+        self.raiz.config(cursor="watch")
+        try:
+            self.btn_atualizar.configure(state="disabled")
+        except Exception:
+            pass
+
+        def progresso(baixado: int, total: int) -> None:
+            if total <= 0:
+                texto = f"Baixando... {baixado / 1e6:.1f} MB"
+            else:
+                texto = (
+                    f"Baixando... {baixado / 1e6:.1f} de {total / 1e6:.1f} MB "
+                    f"({baixado * 100 // total}%)"
+                )
+            try:
+                self.raiz.after(0, lambda: self._atu_texto(texto))
+            except Exception:
+                pass
+
+        def trabalho() -> None:
+            caminho = None
+            erro = ""
+            try:
+                caminho = updater.baixar(info, progresso=progresso)
+            except Exception as exc:
+                erro = str(exc)
+            self.raiz.after(0, lambda: self._fim_download(caminho, erro))
+
+        threading.Thread(target=trabalho, daemon=True).start()
+
+    def _fim_download(self, caminho, erro: str) -> None:
+        self._atu_verificando = False
+        self.raiz.config(cursor="")
+        try:
+            self.btn_atualizar.configure(state="normal")
+        except Exception:
+            pass
+        if erro or caminho is None:
+            self._atu_texto(f"Falha no download: {erro}", erro=True)
+            messagebox.showerror("Atualizações", erro or "Download falhou.")
+            return
+        if updater is None:
+            return
+        if updater.exe_atual() is None:
+            self._atu_texto(
+                "Download concluído. Este programa roda pelo código-fonte; "
+                f"use o EXE baixado: {caminho}",
+            )
+            messagebox.showinfo(
+                "Atualização baixada",
+                "Você está rodando pelo código-fonte (não é o EXE), então não "
+                "dá para trocar o executável automaticamente.\n\n"
+                f"O arquivo novo está em:\n{caminho}",
+            )
+            return
+        if self.proc is not None and self.proc.poll() is None:
+            messagebox.showwarning(
+                "Atualizações",
+                "Há um processamento em andamento. Pare a rodada antes de "
+                "atualizar (o EXE não pode ser trocado em uso).",
+            )
+            return
+        try:
+            updater.aplicar(caminho)
+        except Exception as exc:
+            self._atu_texto(f"Não consegui aplicar: {exc}", erro=True)
+            messagebox.showerror(
+                "Atualizações",
+                f"Não consegui aplicar a atualização:\n{exc}\n\n"
+                f"O arquivo baixado está em:\n{caminho}",
+            )
+            return
+        self._atu_texto(
+            "Atualização pronta: o programa vai fechar e reabrir na versão nova."
+        )
+        messagebox.showinfo(
+            "Atualizando",
+            "O programa vai fechar agora, trocar o executável e abrir de "
+            "novo.\n\nO EXE atual é mantido como BaixadorXML.exe.old caso "
+            "precise voltar.",
+        )
+        # Fecha para liberar o arquivo: o instalador (o proprio EXE novo)
+        # espera este processo terminar antes de trocar o arquivo.
+        try:
+            if self.log_fh:
+                self.log_fh.close()
+        except Exception:
+            pass
+        try:
+            self.raiz.destroy()
+        except Exception:
+            pass
+        os._exit(0)
+
+    def _verificar_atualizacao_silenciosa(self) -> None:
+        """Chamado na abertura do painel, respeitando o intervalo do config."""
+        if updater is None or not self.atu_auto_var.get():
+            return
+        if not self._ler_repo():
+            return
+        try:
+            horas = int(getattr(self.cfg, "atualizacao_intervalo_horas", 24) or 24)
+        except Exception:
+            horas = 24
+        marco_path = APP_DIR / "logs" / "ultima_verificacao_atualizacao.txt"
+        try:
+            if marco_path.exists():
+                quando = float(marco_path.read_text(encoding="utf-8").strip() or 0)
+                if time.time() - quando < max(1, horas) * 3600:
+                    return
+        except Exception:
+            pass
+        self._verificar_atualizacao(silencioso=True)
+        try:
+            marco_path.parent.mkdir(parents=True, exist_ok=True)
+            marco_path.write_text(str(time.time()), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _reconferir_suspeitos(self) -> None:
+        """Acha e reabre dias SEM REGISTROS/FALHA que tem XML no acervo."""
+        t = self._trabalho_atual()
+        if t is None:
+            messagebox.showinfo("Trabalho", "Escolha um trabalho na lista.")
+            return
+        if not messagebox.askyesno(
+            "Reconferir suspeitos",
+            "Vou procurar dias marcados SEM REGISTROS (ou FALHA) que na verdade "
+            "tem XML no acervo, manifesto ou staging — o que acontece quando o "
+            "ERP perde a conexão e a pesquisa volta vazia.\n\n"
+            f"Trabalho: {t.json_path.name}\n\n"
+            "A busca é somente leitura nesta etapa. Continuar?",
+        ):
+            return
+        self.status_var.set("Procurando dias suspeitos...")
+        self.raiz.config(cursor="watch")
+        self.raiz.update_idletasks()
+        try:
+            suspeitas = bx.detectar_sem_registros_suspeitos(t, self.cfg, None)
+        except Exception as exc:
+            messagebox.showerror("Reconferir suspeitos", f"Falhou:\n{exc}")
+            return
+        finally:
+            self.raiz.config(cursor="")
+        if not suspeitas:
+            self.status_var.set("Nenhum dia suspeito.")
+            messagebox.showinfo(
+                "Reconferir suspeitos",
+                "Nenhum dia para reconferir: todo dia SEM REGISTROS/FALHA "
+                "realmente não tem XML no acervo.",
+            )
+            return
+        linhas = [
+            f"• {bx.fmt_date(date.fromisoformat(s.data))} "
+            f"[{s.status}] {s.motivo}"
+            for s in suspeitas[:25]
+        ]
+        if len(suspeitas) > 25:
+            linhas.append(f"... e mais {len(suspeitas) - 25} dia(s)")
+        if not messagebox.askyesno(
+            "Reconferir suspeitos",
+            f"{len(suspeitas)} dia(s) com prova de que tem registros:\n\n"
+            + "\n".join(linhas)
+            + "\n\nDevolver esses dias para PENDENTE? Depois use "
+            "'Continuar Trabalho' para pesquisar de novo no ERP.\n"
+            "(Nada é apagado: manifesto e staging continuam.)",
+        ):
+            self.status_var.set(
+                f"{len(suspeitas)} dia(s) suspeito(s); nenhum foi alterado."
+            )
+            return
+        try:
+            n = bx.reabrir_suspeitos(t, suspeitas, None)
+        except Exception as exc:
+            messagebox.showerror("Reconferir suspeitos", f"Falhou:\n{exc}")
+            return
+        self._refresh_trabalhos()
+        self.status_var.set(
+            f"{n} dia(s) voltaram para PENDENTE. Use 'Continuar Trabalho'."
+        )
+        messagebox.showinfo(
+            "Reconferir suspeitos",
+            f"{n} dia(s) voltaram para PENDENTE.\n\n"
+            "Agora clique em 'Continuar Trabalho' para pesquisar esses dias de "
+            "novo no ERP.",
+        )
+
+    def _diagnostico(self) -> None:
+        """Gera o pacote de diagnostico sem iniciar um processamento."""
+        try:
+            env = os.environ.copy()
+            env["PYTHONUTF8"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
+            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            if getattr(sys, "frozen", False):
+                comando = [sys.executable, "--diagnostico"]
+            else:
+                comando = [
+                    sys.executable, "-u",
+                    str(APP_DIR / "baixar_xml.py"), "--diagnostico",
+                ]
+            r = subprocess.run(
+                comando, cwd=str(APP_DIR), capture_output=True, text=True,
+                encoding="utf-8", errors="replace", env=env,
+                creationflags=flags, timeout=180,
+            )
+            texto = (r.stdout or "") + (r.stderr or "")
+            caminho = ""
+            for linha in reversed(texto.splitlines()):
+                if "Pacote de diagnostico:" in linha and ".zip" in linha:
+                    caminho = linha.split("Pacote de diagnostico:")[-1].strip()
+                    break
+            alvo = Path(caminho) if caminho else None
+            if alvo is not None and alvo.exists():
+                messagebox.showinfo(
+                    "Diagnóstico",
+                    f"Pacote criado:\n{alvo}\n\nEnvie esse ZIP para o suporte.",
+                )
+                try:
+                    os.startfile(str(alvo.parent))
+                except OSError:
+                    pass
+            else:
+                messagebox.showerror(
+                    "Diagnóstico",
+                    "Não consegui gerar o pacote.\n\n" + texto[-1500:],
+                )
+        except Exception as exc:
+            messagebox.showerror("Diagnóstico", f"Falha ao gerar o pacote:\n{exc}")
+
+    def _limpar_log(self) -> None:
+        self.log.configure(state="normal")
+        self.log.delete("1.0", "end")
+        self.log.configure(state="disabled")
+
+
+def _criar_janela():
+    """Cria a janela com ttkbootstrap (fallback para Tk puro)."""
+    if tb is None:
+        janela = tk.Tk()
+        try:
+            ttk.Style(janela).theme_use("vista")
+        except tk.TclError:
+            pass
+        return janela
+    return tb.Window(themename=TEMA)
+
+
+def main() -> int:
+    if tb is None:
+        raiz = tk.Tk()
+        raiz.withdraw()
+        messagebox.showerror(
+            "Baixador XML",
+            "Falta a dependência ttkbootstrap.\n\n"
+            "Instale com:\n    pip install ttkbootstrap\n\n"
+            "Depois abra o painel de novo.",
+        )
+        raiz.destroy()
+        return 1
+    raiz = _criar_janela()
+    painel = Painel(raiz)
+    if "--self-test" in sys.argv:
+        raiz.after(900, raiz.destroy)
+    if "--self-test-run" in sys.argv:
+        raiz.after(600, lambda: painel._rodar(["--exportar", "ultimo"], "teste exportar"))
+        raiz.after(6500, raiz.destroy)
+    if "--self-test-focus" in sys.argv:
+        painel.status_path = bx.LOG_DIR / "teste_foco.json"
+        try:
+            painel.status_path.write_text(
+                json.dumps({"estado": "salvando",
+                            "texto": "teste de foco: painel em primeiro plano"},
+                           ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+        raiz.after(700, painel._poll_status)
+        raiz.after(3500, raiz.destroy)
+    raiz.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
