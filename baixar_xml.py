@@ -934,9 +934,16 @@ class Log:
 
     def _abrir(self):
         if self.file is not None and not self.file.closed:
+            # A pasta pode ter sido apagada com o programa aberto: o arquivo
+            # aberto continua valido no Windows, mas o proximo open falharia.
             return self.file
-        LOG_DIR.mkdir(parents=True, exist_ok=True)
-        self.file = open(self.path, "a", encoding="utf-8")
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            self.file = open(self.path, "a", encoding="utf-8")
+        except OSError:
+            # Pasta apagada/bloqueada no meio da rodada: segue sem arquivo em
+            # vez de derrubar a automacao.
+            self.file = None
         return self.file
 
     def _write(self, nivel: str, msg: str, gravar_sempre: bool = False) -> None:
@@ -947,6 +954,8 @@ class Log:
             return
         try:
             arq = self._abrir()
+            if arq is None:
+                return
             arq.write(line + "\n")
             arq.flush()
         except Exception:
@@ -969,6 +978,8 @@ class Log:
         """Detalhe tecnico de excecao: sempre vai para o arquivo."""
         try:
             arq = self._abrir()
+            if arq is None:
+                return
             arq.write(traceback.format_exc() + "\n")
             arq.flush()
         except Exception:
@@ -7885,6 +7896,83 @@ def manifesto_path(base: str, d: date) -> Path:
     return MANIFESTOS_DIR / f"{slug}_{d:%Y-%m-%d}.json"
 
 
+def _dias_com_xml_no_mes(
+    pasta: Path, ano: int, mes: int, workers: int = 16
+) -> set[date]:
+    """Datas de emissao presentes no mes, numa passada so pelo acervo.
+
+    Antes, cada dia consultado varria a pasta do mes inteira e abria cada XML
+    de novo (`_xmls_do_dia_no_acervo`). Com 86 dias do mesmo mes isso dava
+    ~18 minutos travado na interface. Aqui a pasta e listada UMA vez e serve
+    para todos os dias do mes.
+
+    A leitura dos XMLs roda em varias threads porque o custo e de DISCO (abrir
+    e ler o comeco de cada arquivo), nao de CPU: medido em 10.800 XMLs, caiu de
+    65 s para ~1,7 s. A data sai de `ler_xml_resumo`, que le so o comeco de
+    cada arquivo e e o que o resto do programa ja usa.
+    """
+    alvo = norm_text(MESES_PT[mes])
+    achados: set[date] = set()
+    arquivos: list[Path] = []
+    try:
+        if not pasta.exists():
+            return achados
+        for empresa in pasta.iterdir():
+            try:
+                if not empresa.is_dir():
+                    continue
+                pasta_ano = empresa / str(ano)
+                if not pasta_ano.is_dir():
+                    continue
+                for pasta_mes in pasta_ano.iterdir():
+                    try:
+                        if not pasta_mes.is_dir():
+                            continue
+                        if norm_text(pasta_mes.name) != alvo:
+                            continue
+                        for raiz, _dirs, nomes in os.walk(pasta_mes):
+                            for nome in nomes:
+                                if nome.lower().endswith(".xml"):
+                                    arquivos.append(Path(raiz) / nome)
+                    except OSError:
+                        continue
+            except OSError:
+                continue
+    except Exception:
+        pass
+    if not arquivos:
+        return achados
+
+    def ler(path: Path) -> Optional[date]:
+        try:
+            _tipo, _chave, data, _prob = ler_xml_resumo(path, validar=False)
+            return data
+        except Exception:
+            return None
+
+    if len(arquivos) < 50 or workers <= 1:
+        for path in arquivos:
+            data = ler(path)
+            if data is not None:
+                achados.add(data)
+        return achados
+
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
+            for data in pool.map(ler, arquivos, chunksize=64):
+                if data is not None:
+                    achados.add(data)
+    except Exception:
+        # Sem threads: cai para a leitura simples (mais lenta, mas funciona).
+        for path in arquivos:
+            data = ler(path)
+            if data is not None:
+                achados.add(data)
+    return achados
+
+
 def _xmls_do_dia_no_acervo(pasta: Path, d: date, limite: int = 1) -> int:
     """Quantos XMLs com data de emissao `d` existem na pasta do acervo.
 
@@ -8499,6 +8587,22 @@ def detectar_sem_registros_suspeitos(
     """
     out: list[Suspeita] = []
     pasta = pasta_do_trabalho(trabalho, cfg)
+    # Indice por mes: le cada pasta de mes UMA vez e reaproveita para todos os
+    # dias. Sem isso, cada dia varria o mes inteiro de novo (86 dias do mesmo
+    # mes davam ~18 minutos travado na interface).
+    cache_mes: dict[tuple[int, int], set[date]] = {}
+
+    def dias_do_mes(d: date) -> set[date]:
+        chave = (d.year, d.month)
+        if chave not in cache_mes:
+            if log is not None:
+                log.info(
+                    f"Conferindo o acervo de {MESES_PT[d.month]}/{d.year} "
+                    "(uma leitura para todos os dias do mes)..."
+                )
+            cache_mes[chave] = _dias_com_xml_no_mes(pasta, d.year, d.month)
+        return cache_mes[chave]
+
     for iso, item in sorted((trabalho.data.get("dias") or {}).items()):
         try:
             d = date.fromisoformat(iso)
@@ -8539,11 +8643,13 @@ def detectar_sem_registros_suspeitos(
                     fonte.append("staging")
         except Exception:
             pass
-        # 3) o proprio acervo tem NF-e emitida no dia
+        # 3) o proprio acervo tem NF-e emitida no dia. So vale a pena ler o
+        # acervo quando manifesto/staging nao deram prova: se ja ha prova, a
+        # leitura do mes inteiro seria trabalho perdido.
         arquivos_acervo = 0
-        if verificar_acervo:
+        if verificar_acervo and not motivos:
             try:
-                arquivos_acervo = _xmls_do_dia_no_acervo(pasta, d, limite=1)
+                arquivos_acervo = 1 if d in dias_do_mes(d) else 0
             except Exception:
                 arquivos_acervo = 0
             if arquivos_acervo > 0:

@@ -306,6 +306,7 @@ class Painel:
             value=str(getattr(self.cfg, "atualizacao_canal", "estavel") or "estavel")
         )
         self._atu_verificando = False
+        self._reconf_verificando = False
         self.rodada_total = 0
         self.rodada_feitos = 0
         self.status_var = tk.StringVar(value="Pronto.")
@@ -1499,6 +1500,7 @@ class Painel:
         if not linhas:
             return
         try:
+            # A pasta pode ter sido apagada com o painel aberto: recria.
             self.log_filtrado_path.parent.mkdir(parents=True, exist_ok=True)
             novo = not self.log_filtrado_path.exists()
             with open(self.log_filtrado_path, "a", encoding="utf-8") as f:
@@ -1896,26 +1898,57 @@ class Painel:
         Antes eram dois botoes quase iguais ("Reconferir Sem Registros" e
         "Reconferir Suspeitos"). Agora a lista e montada uma vez, mostrada com
         o motivo de cada dia, e os dias escolhidos vao direto para o ERP.
+
+        A montagem da lista le o acervo e pode demorar em pasta grande, entao
+        roda em segundo plano: a janela continua respondendo (antes travava).
         """
         t = self._trabalho_atual()
         if t is None:
             messagebox.showinfo("Trabalho", "Escolha um trabalho na lista.")
             return
+        if self._reconf_verificando:
+            messagebox.showinfo(
+                "Reconferir dias", "Já estou montando a lista; aguarde."
+            )
+            return
         base_trab = str(t.data.get("base") or "")
         if base_trab and base_trab != self.base_var.get().strip():
             self.base_var.set(base_trab)
             self.status_var.set(f"Usando a base do trabalho: {base_trab}")
-        self.status_var.set("Procurando dias para reconferir...")
-        self.raiz.config(cursor="watch")
-        self.raiz.update_idletasks()
+        self._reconf_verificando = True
+        self.status_var.set(
+            "Procurando dias para reconferir (lendo o acervo)..."
+        )
         try:
-            plano = bx.plano_reconferencia(t, self.cfg, None)
-        except Exception as exc:
-            messagebox.showerror("Reconferir dias", f"Falhou:\n{exc}")
+            self.btn_reconferir.configure(state="disabled")
+        except Exception:
+            pass
+
+        def trabalho() -> None:
+            plano = None
+            erro = ""
+            try:
+                plano = bx.plano_reconferencia(t, self.cfg, None)
+            except Exception as exc:
+                erro = str(exc)
+            self.raiz.after(
+                0, lambda: self._fim_plano_reconferencia(t, plano, erro)
+            )
+
+        threading.Thread(target=trabalho, daemon=True).start()
+
+    def _fim_plano_reconferencia(self, t, plano, erro: str) -> None:
+        self._reconf_verificando = False
+        try:
+            self.btn_reconferir.configure(state="normal")
+        except Exception:
+            pass
+        self.raiz.config(cursor="")
+        if erro:
+            self.status_var.set("Falha ao procurar dias para reconferir.")
+            messagebox.showerror("Reconferir dias", f"Falhou:\n{erro}")
             return
-        finally:
-            self.raiz.config(cursor="")
-        if not plano.dias:
+        if plano is None or not plano.dias:
             self.status_var.set("Nada para reconferir.")
             messagebox.showinfo(
                 "Reconferir dias",
@@ -1944,6 +1977,7 @@ class Painel:
             "baixado; se continuar zerado, é reconfirmado antes de aceitar."
         )
         if not self._confirmar_inicio("Reconferir dias", detalhes):
+            self.status_var.set("Pronto.")
             return
         args = ["--trabalho", str(t.json_path), "--reconferir"]
         if lote > 0:
