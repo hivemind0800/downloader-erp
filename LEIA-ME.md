@@ -202,36 +202,36 @@ O exe junta o painel e o CLI e **não precisa de Python instalado** para rodar.
 
 ### Atualização automática (GitHub Releases)
 
-O repositório já vem configurado: **`tiago-txt/downloader-erp`**.
-O painel consulta as releases do GitHub e, quando há versão nova, **avisa e pergunta**
-antes de atualizar (nunca instala sozinho).
+O repositório é **fixo no programa**: `hivemind0800/downloader-erp` (definido em
+`versao.py` → `REPO`). Não é configurável no painel nem no `config.json`, de propósito:
+todas as instalações passam a apontar para a mesma fonte de atualização.
 
-1. Em **Configurações e Ferramentas → Atualizações** o campo **Repositório** já vem
-   preenchido (`tiago-txt/downloader-erp`). Para trocar, use o formato `dono/repositorio`
-   (o mesmo do endereço `github.com/dono/repositorio`) ou o `config.json`
-   (`"atualizacao_repo": "dono/repositorio"`).
-2. Para publicar uma versão: suba `VERSAO` em `versao.py`, rode `build_exe.bat`, e publique
-   a release.
-   - **Pelo site**: em `github.com/tiago-txt/downloader-erp/releases/new`, tag `v1.6.0`,
-     título `v1.6.0`, e **anexe `dist\BaixadorXML.exe`** na área de arquivos.
-   - **Pelo script** (mais rápido, precisa de um token):
-     ```bat
-     set GITHUB_TOKEN=seu_token
-     python publicar_release.py
-     ```
-     O token precisa do escopo `repo` (classic) ou "Contents: Read and write"
-     (fine-grained). O script cria a release, anexa o EXE e confere pela mesma API que
-     o painel usa.
-   - O canal `pre` aceita releases marcadas como *pre-release*; o `estavel` usa a `latest`.
-3. No painel, **Verificar atualizações** consulta na hora; com *Verificar sozinho ao abrir*
-   ligado, ele checa no máximo uma vez por dia (`atualizacao_intervalo_horas`).
+O painel consulta as releases e, quando há versão nova, **avisa e pergunta** antes de
+atualizar (nunca instala sozinho).
+
+**Publicar uma versão** (fluxo normal):
+
+1. suba `VERSAO` em `versao.py` (ex.: `1.6.1`);
+2. rode `build_exe.bat` (gera `dist\BaixadorXML.exe` com a versão carimbada);
+3. rode `python publicar_release.py` — ele envia o código, cria a release `v1.6.1` e
+   **anexa o EXE automaticamente**.
+
+O token fica em `.github_token` (na pasta do programa, fora do Git) ou na variável
+`GITHUB_TOKEN`. Para token fine-grained: **Repository access** inclui o repositório e
+**Repository permissions → Contents = Read and write** (só `Read` dá o erro
+`403 Resource not accessible by personal access token`). Token classic: escopo `repo`.
+
+Opções do script: `--so-release` (não envia código), `--so-codigo`, `--pre`
+(pre-release), `--notas "texto"`, `--exe caminho`.
+
+No painel, **Verificar atualizações** consulta na hora; com *Verificar sozinho ao abrir*
+ligado, ele checa no máximo uma vez por dia (`atualizacao_intervalo_horas`).
 
 Como funciona a troca: o EXE novo é baixado para a pasta temporária e **ele mesmo** roda como
 instalador (`--aplicar-atualizacao`), espera o programa fechar, troca o `BaixadorXML.exe`
 (o antigo fica como `BaixadorXML.exe.old`) e abre a versão nova. Não usa `.bat`, então
 caminho com acento/espaço funciona. **Config, trabalhos, manifestos, logs e XMLs não são
 tocados.** O log da instalação fica em `%TEMP%\baixador_atualizacao.log`.
-Se o repositório não estiver configurado, a verificação é ignorada sem erro.
 
 ## Paralelismo (abas)
 
@@ -984,7 +984,6 @@ ajusto o tratamento (fechar, repetir, abortar o dia ou parar tudo).
   "log_detalhado": false,
   "tentativas_reconexao": 2,
   "espera_reconexao": 90,
-  "atualizacao_repo": "dono/repositorio",
   "atualizacao_auto": true,
   "atualizacao_canal": "estavel",
   "atualizacao_intervalo_horas": 24
@@ -1044,12 +1043,13 @@ ajusto o tratamento (fechar, repetir, abortar o dia ou parar tudo).
   e refaz o dia/bloco antes de encerrar a rodada (padrão 2; 0 desliga a reconexão automática).
 - **espera_reconexao**: segundos esperando a conexão com o servidor do ERP voltar, por tentativa
   (padrão 90). Enquanto espera, o painel mostra "aguardando o ERP reconectar".
-- **atualizacao_repo**: repositório do GitHub das releases, no formato `dono/repositorio`.
-  Vazio = desliga a verificação de atualização (padrão vazio).
 - **atualizacao_auto**: verifica sozinho ao abrir o painel, no máximo uma vez a cada
   `atualizacao_intervalo_horas` (padrão true). Nunca instala sem confirmação.
 - **atualizacao_canal**: `"estavel"` (release `latest`) ou `"pre"` (inclui pre-releases).
 - **atualizacao_intervalo_horas**: intervalo mínimo entre verificações automáticas (padrão 24).
+
+O **repositório de atualização não fica no config**: é fixo no programa
+(`versao.py → REPO = "hivemind0800/downloader-erp"`).
 - **modo_trabalho**: liga o modo trabalho (no `config.json` atual está `true`; o padrão de fábrica é
   `false`). O robô devolve o computador enquanto o ERP salva e avisa antes de voltar a clicar.
 - **modo_trabalho_aviso**: segundos do aviso antes de o robô assumir (padrão 60 = 1 minuto;

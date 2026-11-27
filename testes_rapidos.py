@@ -40,6 +40,15 @@ checar("versao 4 partes", v.eh_mais_nova("1.6.0.1", "1.6.0") is True)
 import atualizacao as atu
 
 checar(
+    "repo oficial fixo",
+    atu.repositorio_oficial() == "hivemind0800/downloader-erp",
+    atu.repositorio_oficial(),
+)
+checar(
+    "repo ignora config",
+    atu.normalizar_repo(atu.repositorio_oficial()) == "hivemind0800/downloader-erp",
+)
+checar(
     "normalizar_repo url",
     atu.normalizar_repo("https://github.com/dono/repo") == "dono/repo",
 )
@@ -229,16 +238,15 @@ checar(
 # ------------------------------------------- config grava novos campos
 cfg2 = bx.Config()
 cfg2.base = "teste2"
-cfg2.atualizacao_repo = "dono/repo"
 cfg2.tentativas_reconexao = 3
 caminho_cfg = tmp / "config.json"
 bx.CONFIG_PATH = caminho_cfg
 cfg2.save()
 salvo = json.loads(caminho_cfg.read_text(encoding="utf-8"))
-checar("config grava repo", salvo.get("atualizacao_repo") == "dono/repo")
+checar("config NAO grava repo (fixo no programa)",
+       "atualizacao_repo" not in salvo, str(salvo.get("atualizacao_repo")))
 checar("config grava reconexao", salvo.get("tentativas_reconexao") == 3)
 lido = bx.Config.load()
-checar("config le repo", lido.atualizacao_repo == "dono/repo")
 checar("config le canal", lido.atualizacao_canal in ("estavel", "pre"))
 
 # ---------------------------------------------------- instalador nativo

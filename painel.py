@@ -864,7 +864,6 @@ class Painel:
         tb.Label(atu, text="Repositório").grid(row=0, column=0, sticky="w")
         e_repo = tb.Entry(
             atu, textvariable=self.repo_var, state="readonly",
-            readonlybackground="#eef2f7",
         )
         e_repo.grid(row=0, column=1, sticky="ew", padx=(6, 8))
         self.btn_atualizar = tb.Button(
