@@ -8509,18 +8509,20 @@ def detectar_sem_registros_suspeitos(
             continue
         motivos: list[str] = []
         fonte: list[str] = []
-        # 1) manifesto gravado para o dia tem arquivos (ou diz que havia registros)
+        # 1) manifesto gravado para o dia tem arquivos (ou diz que havia
+        # registros). Vale para SEM REGISTROS (zero falso) e para FALHA (o dia
+        # tinha registros e o save foi interrompido no meio).
         try:
             man = Manifesto.para(cfg.base, d, cfg.situacao)
             docs = safe_int(man.data.get("marcados"))
             total_man = len(man.data.get("arquivos") or [])
-            if st == Trabalho.STATUS_SEM and docs > 0:
+            if docs > 0:
                 motivos.append(
                     f"o manifesto diz que o ERP tinha {docs} registro(s) "
                     f"neste dia ({total_man} arquivo(s) gravado(s))"
                 )
                 fonte.append("manifesto")
-            elif st == Trabalho.STATUS_SEM and total_man > 0:
+            elif total_man > 0:
                 motivos.append(
                     f"manifesto tem {total_man} arquivo(s) gravados"
                 )
@@ -8563,6 +8565,70 @@ def detectar_sem_registros_suspeitos(
                 f"({out[-1].motivo}); vale reconferir no ERP."
             )
     return out
+
+
+@dataclass
+class PlanoReconferencia:
+    """Dias que o "Reconferir dias" vai refazer, com o motivo de cada um."""
+
+    dias: list[date] = field(default_factory=list)
+    detalhes: dict[str, str] = field(default_factory=dict)   # iso -> motivo
+    sem_registros: int = 0
+    suspeitos: int = 0
+    falhas: int = 0
+
+    def motivo(self, d: date) -> str:
+        return self.detalhes.get(d.isoformat(), "")
+
+
+def plano_reconferencia(
+    trabalho: "Trabalho",
+    cfg: "Config",
+    log: Optional["Log"] = None,
+    incluir_falhas: bool = True,
+    verificar_acervo: bool = True,
+) -> PlanoReconferencia:
+    """Junta tudo o que vale reconferir em UMA lista de dias.
+
+    Antes eram dois botoes quase iguais:
+      - "Reconferir Sem Registros": refazia TODOS os dias SEM REGISTROS;
+      - "Reconferir Suspeitos": achava dias com prova contraria (XML no acervo).
+
+    Agora e um so: entram os dias SEM REGISTROS (todos, porque e barato
+    pesquisar de novo) MAIS os dias em FALHA que tem prova de que o ERP tinha
+    registros (manifesto/staging/acervo). Assim nao sobra trabalho repetido e
+    os dias perdidos por queda de conexao aparecem com o motivo.
+    """
+    plano = PlanoReconferencia()
+    suspeitas = detectar_sem_registros_suspeitos(
+        trabalho, cfg, log, verificar_acervo=verificar_acervo
+    )
+    por_dia = {s.data: s for s in suspeitas}
+
+    for iso, item in (trabalho.data.get("dias") or {}).items():
+        try:
+            d = date.fromisoformat(iso)
+        except ValueError:
+            continue
+        st = str(item.get("status") or "")
+        s = por_dia.get(iso)
+        if st == Trabalho.STATUS_SEM:
+            plano.dias.append(d)
+            plano.sem_registros += 1
+            if s is not None:
+                plano.suspeitos += 1
+                plano.detalhes[iso] = f"SEM REGISTROS, mas {s.motivo}"
+            else:
+                plano.detalhes[iso] = (
+                    "marcado como SEM REGISTROS (vai conferir de novo)"
+                )
+        elif st == Trabalho.STATUS_FALHA and incluir_falhas and s is not None:
+            plano.dias.append(d)
+            plano.falhas += 1
+            plano.suspeitos += 1
+            plano.detalhes[iso] = f"FALHA, mas {s.motivo}"
+    plano.dias.sort()
+    return plano
 
 
 def reabrir_suspeitos(
@@ -9226,10 +9292,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                         help="com --trabalho/--continuar: processa SOMENTE os dias em FALHA")
     parser.add_argument("--sem-registros", action="store_true", dest="sem_registros",
                         help="com --trabalho/--continuar: reconfere SOMENTE os dias em SEM REGISTROS")
-    parser.add_argument("--suspeitos", action="store_true",
-                        help="lista (e opcionalmente reabre) dias FALHA/SEM REGISTROS que tem XMLs no acervo")
-    parser.add_argument("--reabrir", action="store_true",
-                        help="com --suspeitos: devolve esses dias para PENDENTE no trabalho")
+    parser.add_argument("--reconferir", action="store_true",
+                        help="reconfere no ERP os dias SEM REGISTROS e os FALHA com prova de registros")
+    parser.add_argument("--listar-reconferir", action="store_true",
+                        help="com --reconferir: so lista os dias, sem pesquisar no ERP")
+    parser.add_argument("--dias", action="append", type=parse_date_arg, default=[],
+                        help="processa SOMENTE estas datas (pode repetir: --dias 01/03/2025 --dias 02/03/2025)")
     parser.add_argument("--retentativas", type=int,
                         help="voltas extras para os dias que ficarem em FALHA nesta rodada")
     parser.add_argument("--base", help="nome da base no titulo do ERP")
@@ -9448,7 +9516,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         finally:
             log.close()
 
-    if args.suspeitos:
+    if args.reconferir:
         log = Log(detalhado=cfg.log_detalhado)
         try:
             trabalho: Optional[Trabalho] = None
@@ -9463,40 +9531,54 @@ def main(argv: Optional[list[str]] = None) -> int:
                 log.error("Nenhum trabalho encontrado.")
                 return 2
             print(f"Trabalho: {trabalho.json_path.name}")
-            print("Procurando dias FALHA/SEM REGISTROS com prova contraria...")
-            suspeitas = detectar_sem_registros_suspeitos(trabalho, cfg, log)
-            print()
-            if not suspeitas:
-                print(
-                    "Nenhum dia suspeito: todo dia SEM REGISTROS/FALHA "
-                    "realmente nao tem XML no acervo."
-                )
-                return 0
-            print(f"{len(suspeitas)} dia(s) para reconferir:")
-            for s in suspeitas[:60]:
-                print(
-                    f" - {fmt_date(date.fromisoformat(s.data))} [{s.status}] "
-                    f"{s.motivo}"
-                )
-            if len(suspeitas) > 60:
-                print(f" ... e mais {len(suspeitas) - 60} dia(s).")
-            if args.reabrir:
-                n = reabrir_suspeitos(trabalho, suspeitas, log)
-                print()
-                print(
-                    f"{n} dia(s) voltaram para PENDENTE. Use 'Continuar "
-                    "trabalho' para pesquisar de novo no ERP."
-                )
-                return 0
-            print()
             print(
-                "Nada foi alterado. Para devolver esses dias para a fila, rode "
-                "de novo com --reabrir (ou use o botao 'Reconferir suspeitos' "
-                "no painel)."
+                "Procurando dias SEM REGISTROS e FALHA que valem reconferir..."
             )
-            return 3
+            plano = plano_reconferencia(trabalho, cfg, log)
+            print()
+            if not plano.dias:
+                print(
+                    "Nada para reconferir: nenhum dia SEM REGISTROS e nenhum "
+                    "dia FALHA com prova de registros."
+                )
+                return 0
+            print(
+                f"{len(plano.dias)} dia(s) para reconferir "
+                f"({plano.sem_registros} sem registros, "
+                f"{plano.falhas} falha(s) com prova, "
+                f"{plano.suspeitos} suspeito(s))."
+            )
+            for d in plano.dias[:60]:
+                motivo = plano.motivo(d)
+                print(f" - {fmt_date(d)}: {motivo}")
+            if len(plano.dias) > 60:
+                print(f" ... e mais {len(plano.dias) - 60} dia(s).")
+            if args.listar_reconferir:
+                print()
+                print("Somente listagem (--listar-reconferir). Nada foi alterado.")
+                return 0
+            if not args.teste and not args.sem_conferir:
+                interativo = (
+                    sys.stdin.isatty()
+                    and not os.environ.get("BAIXADOR_PAINEL_STATUS")
+                )
+                if not conferir_antes_de_continuar(
+                    trabalho, cfg, log, interativo=interativo
+                ):
+                    return 3
+            ABORTADOR.iniciar(getattr(cfg, "atalho_abortar", "F12"))
+            if not erp.hwnd:
+                erp.localizar()
+            executar_lote(
+                erp, None, estado, cfg, log, plano.dias,
+                teste=args.teste,
+                forcar=True,
+                interativo=False,
+                trabalho=None if args.teste else trabalho,
+            )
+            return 0
         except Exception as exc:
-            log.error(f"Falha ao procurar dias suspeitos: {exc}")
+            log.error(f"Falha ao reconferir: {exc}")
             return 2
         finally:
             log.close()
@@ -9568,7 +9650,15 @@ def main(argv: Optional[list[str]] = None) -> int:
                 log.error("Nenhum trabalho encontrado em " + str(TRABALHOS_DIR))
                 return 2
             limite = args.limite if args.limite is not None else cfg.limite_periodo
-            if args.sem_registros:
+            if args.dias:
+                # Lista explicita (usada pelo "Reconferir dias" do painel): so
+                # estes dias, mesmo que ja estejam OK/SEM REGISTROS no JSON.
+                pend = sorted(set(args.dias))
+                print(
+                    f"Modo --dias: processando SOMENTE {len(pend)} dia(s) "
+                    "escolhido(s)."
+                )
+            elif args.sem_registros:
                 pend = t.sem_registros(limite)
             elif args.falhas:
                 pend = t.falhas(limite)
@@ -9590,7 +9680,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 sys.stdin.isatty()
                 and not os.environ.get("BAIXADOR_PAINEL_STATUS")
             )
-            if not args.teste and not args.sem_conferir:
+            if not args.teste and not args.sem_conferir and not args.dias and not args.sem_registros:
                 if not conferir_antes_de_continuar(
                     t, cfg, log, interativo=interativo
                 ):
@@ -9605,7 +9695,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             executar_lote(
                 erp, plan, estado, cfg, log, pend,
                 teste=args.teste,
-                forcar=bool(t.data.get("refazer")) or bool(args.sem_registros),
+                forcar=(
+                    bool(t.data.get("refazer"))
+                    or bool(args.sem_registros)
+                    or bool(args.dias)
+                ),
                 interativo=False,
                 trabalho=None if args.teste else t,
             )
@@ -9677,7 +9771,13 @@ def main(argv: Optional[list[str]] = None) -> int:
                 print("Cada dia e uma linha no JSON; o final tem a exportacao mensal.")
 
             limite = args.limite if args.limite is not None else cfg.limite_periodo
-            if args.sem_registros:
+            if args.dias:
+                pend = sorted(set(args.dias))
+                print(
+                    f"Modo --dias: processando SOMENTE {len(pend)} dia(s) "
+                    "escolhido(s)."
+                )
+            elif args.sem_registros:
                 pend = t.sem_registros(limite)
             elif args.falhas:
                 pend = t.falhas(limite)
@@ -9693,6 +9793,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 and not args.sem_conferir
                 and not args.falhas
                 and not args.sem_registros
+                and not args.dias
             ):
                 if not conferir_antes_de_continuar(
                     t, cfg, log, interativo=interativo
@@ -9710,7 +9811,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             executar_lote(
                 erp, plan, estado, cfg, log, pend,
                 forcar=(
-                    bool(t.data.get("refazer")) or bool(args.sem_registros)
+                    bool(t.data.get("refazer"))
+                    or bool(args.sem_registros)
+                    or bool(args.dias)
                 ),
                 interativo=False,
                 trabalho=t,

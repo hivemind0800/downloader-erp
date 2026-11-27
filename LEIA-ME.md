@@ -112,12 +112,13 @@ e é dividida em duas abas:
   Base e o período do trabalho.
 - **Progresso**: barra com a porcentagem concluída e badges Total, OK, Pendentes, Falhas,
   Abortados e Sem Registros — todos alimentados pela mesma contagem de `Trabalho.contagem()`.
-- **Ações**: **Continuar Trabalho**, **Retentar Falhas**, **Reconferir Sem Registros**,
+- **Ações**: **Continuar Trabalho**, **Retentar Falhas**, **Reconferir Dias**,
   **Validar antes de continuar**,
   **Manter painel em foco** e **Parar / Abortar**.
   **Retentar Falhas** refaz só os dias em **FALHA** (não toca nos pendentes e não audita os OK).
-  **Reconferir Sem Registros** refaz só os dias marcados como **SEM REGISTROS** (para o caso de
-  um dia ter sido marcado errado).
+  **Reconferir Dias** junta os dois casos que antes eram dois botões: refaz os dias marcados como
+  **SEM REGISTROS** e os dias em **FALHA** que têm prova de registros (XML no acervo, manifesto ou
+  staging). Lista os dias com o motivo de cada um antes de começar.
 
 **Aba Configurações e Ferramentas**
 
@@ -188,7 +189,7 @@ O exe junta o painel e o CLI e **não precisa de Python instalado** para rodar.
   ```
   Os mesmos parâmetros do `python baixar_xml.py`: `--base`, `--pasta`, `--situacao`,
   `--situacao-indice`, `--limite`, `--data`, `--trabalho`, `--continuar`, `--de/--ate`,
-  `--config`, `--teste`, `--forcar`, `--falhas`, `--sem-registros`, `--suspeitos`, `--reabrir`,
+  `--config`, `--teste`, `--forcar`, `--falhas`, `--reconferir`, `--sem-registros`, `--dias`,
   `--retentativas`, `--contar`, `--erp`, `--diagnostico`, `--conferir`, `--todos`,
   `--sem-conferir`, `--modo-trabalho`, `--sem-modo-trabalho`, `--aviso-segundos`.
 - **Regerar o exe** (se mexer no código): duplo clique em **`build_exe.bat`**. Ele instala/atualiza
@@ -550,39 +551,39 @@ próxima rodada — nunca é descartado.
 Além disso, `Marcar Todos` passou a tentar **6 vezes** com espera crescente antes de devolver 0,
 e o log avisa quando isso acontece.
 
-### Reconferir dias já marcados como SEM REGISTROS
+### Reconferir Dias (dias SEM REGISTROS e FALHA com prova de registros)
 
-Para um dia que foi marcado errado (ou que você desconfia), use:
+Antes existiam dois botões quase iguais: **Reconferir Sem Registros** e **Reconferir Suspeitos**.
+Agora é **um só**, porque os dois fazem a mesma coisa: pesquisar o dia de novo no ERP.
 
-- no painel: **Reconferir Sem Registros** (aba Execução);
-- no console: `--trabalho <json> --sem-registros`.
+Ele monta **uma lista** com:
 
-Ele processa **somente** os dias nesse status, com `--forcar`, e a mesma confirmação vale: se o
-dia tiver registros, é baixado; se continuar zerado, é reconfirmado antes de aceitar (inclusive
-com o dia de controle).
+- **todos** os dias marcados como **SEM REGISTROS** (é barato pesquisar de novo);
+- os dias em **FALHA** que têm **prova de registros** — `marcados` > 0 no **manifesto**, arquivos
+  no **manifesto**, arquivos no **staging**, ou XML no **acervo** com aquela data de emissão.
 
-### Reconferir Suspeitos (dias perdidos por queda de conexão)
+E mostra o motivo de cada dia antes de começar, por exemplo:
 
-Quando o ERP perde a sessão, a pesquisa volta vazia e vários dias podem ter sido marcados como
-**SEM REGISTROS** por engano. Para achar esses dias sem refazer o trabalho inteiro:
+```
+19/03/2025: SEM REGISTROS, mas o manifesto diz que o ERP tinha 1744 registro(s) neste dia
+22/03/2025: FALHA, mas o manifesto diz que o ERP tinha 1875 registro(s) neste dia (576 gravados)
+25/03/2025: marcado como SEM REGISTROS (vai conferir de novo)
+```
 
-- no painel: **Reconferir Suspeitos** (aba Execução);
-- no console:
-  ```bat
-  BaixadorXML.exe --suspeitos --trabalho <json>            (só lista)
-  BaixadorXML.exe --suspeitos --trabalho <json> --reabrir  (devolve para PENDENTE)
-  ```
+No painel: **Reconferir Dias** (aba Execução). No console:
 
-A busca é **somente leitura** e procura prova contrária em três lugares: o **manifesto** do dia
-(se ele registra `marcados` > 0 ou arquivos), o **staging**, e o **acervo** (XML cuja data de
-emissão é aquele dia). Depois de `--reabrir`, os dias voltam para **PENDENTE** e você usa
-**Continuar Trabalho** para pesquisá-los de novo no ERP.
+```bat
+BaixadorXML.exe --reconferir --trabalho <json> --listar-reconferir   (só lista)
+BaixadorXML.exe --reconferir --trabalho <json>                       (lista e pesquisa)
+```
 
-Nada é apagado: o manifesto e o staging existentes continuam e são aproveitados.
+Os dias vão ao ERP com `--forcar`: se tiverem venda, são baixados; se continuarem zerados, são
+reconfirmados antes de aceitar (inclusive com o dia de controle). **Dias OK nunca entram** e nada
+é apagado: o manifesto e o staging existentes são aproveitados.
 
-**No seu diagnóstico de 27/11/2026** esse comando encontra 19, 20, 21 e 23/03/2025: o manifesto
-de cada um registra 1.744, 1.696, 1.881 e 1.407 registros, mas os dias estavam como SEM REGISTROS
-— foram perdidos quando a sessão do ERP caiu durante a rodada.
+**No seu diagnóstico de 27/11/2026** o comando encontra 87 dias, incluindo os 4 perdidos por queda
+de sessão (19, 20, 21 e 23/03/2025, com 1.744, 1.696, 1.881 e 1.407 registros no manifesto) e o
+22/03/2025 em FALHA com 576 de 1.875 arquivos já gravados.
 
 O **Validar trabalho** também avisa quando o trabalho diz **SEM REGISTROS** mas existe XML
 daquele dia no acervo — sinal de que o dia foi perdido e precisa ser refeito.

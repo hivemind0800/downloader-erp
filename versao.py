@@ -9,7 +9,7 @@ com o mesmo numero na tag (ex.: v1.6.0).
 from __future__ import annotations
 
 # Formato: MAIOR.MENOR.CORRECAO (aceita tambem 4 numeros).
-VERSAO = "1.6.0"
+VERSAO = "1.6.1"
 
 # Repositorio oficial das releases. Fica FIXO no codigo (nao e configuravel no
 # painel): assim qualquer instalacao aponta para a mesma fonte de atualizacao.

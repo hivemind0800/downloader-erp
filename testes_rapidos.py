@@ -249,6 +249,45 @@ checar("config grava reconexao", salvo.get("tentativas_reconexao") == 3)
 lido = bx.Config.load()
 checar("config le canal", lido.atualizacao_canal in ("estavel", "pre"))
 
+# ------------------------------------------- plano de reconferencia unificado
+trab_rec = bx.Trabalho(TRAB_DIR / "trabalho_reconf.json")
+trab_rec.data = {
+    "versao": 1,
+    "base": "teste",
+    "inicio": "2025-03-01",
+    "fim": "2025-03-31",
+    "pasta_xml": str(tmp / "acervo"),
+    "dias": {
+        "2025-03-20": {"status": bx.Trabalho.STATUS_SEM, "registros": 0},
+        "2025-03-21": {"status": bx.Trabalho.STATUS_OK, "registros": 10},
+        "2025-03-22": {"status": bx.Trabalho.STATUS_FALHA, "registros": 1875},
+        "2025-03-23": {"status": bx.Trabalho.STATUS_PENDENTE},
+    },
+}
+trab_rec._salvar_json()
+man2 = bx.Manifesto("teste", date(2025, 3, 22), "Confirmado")
+man2.data["marcados"] = 1875
+man2.adicionar(["NOVO POSTO/2025/marco/NFCe/y.xml"], 1875, 1)
+man2._salvar()
+
+plano = bx.plano_reconferencia(trab_rec, cfg, None, verificar_acervo=False)
+checar("plano inclui SEM REGISTROS", date(2025, 3, 20) in plano.dias, str(plano.dias))
+checar(
+    "plano inclui FALHA com prova",
+    date(2025, 3, 22) in plano.dias,
+    str([bx.fmt_date(d) for d in plano.dias]),
+)
+checar("plano nao inclui OK", date(2025, 3, 21) not in plano.dias)
+checar("plano nao inclui PENDENTE", date(2025, 3, 23) not in plano.dias)
+checar("plano conta falhas", plano.falhas == 1, str(plano.falhas))
+checar("plano conta sem registros", plano.sem_registros == 1, str(plano.sem_registros))
+checar(
+    "plano tem motivo do dia",
+    "1875" in plano.motivo(date(2025, 3, 22)),
+    plano.motivo(date(2025, 3, 22)),
+)
+checar("plano dias ordenados", plano.dias == sorted(plano.dias))
+
 # ---------------------------------------------------- instalador nativo
 base_inst = tmp / "Pasta Ação Baixador"
 base_inst.mkdir(parents=True, exist_ok=True)

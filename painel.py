@@ -106,6 +106,12 @@ AJUDA = (
     "sem validar o acervo antes. Use quando a rodada terminou com falhas "
     "(ex.: queda de conexão, conferência sem bater) e você quer tentar de "
     "novo sem mexer nos dias pendentes.\n"
+    "• Reconferir dias: UM botão que junta os dois casos antigos. Ele lista os "
+    "dias marcados como SEM REGISTROS e os dias em FALHA que tem prova de "
+    "registros (XML no acervo, manifesto ou staging) e pesquisa todos de novo "
+    "no ERP. Se o dia tiver venda, é baixado; se continuar zerado, é "
+    "reconfirmado antes de aceitar. Nada é apagado e os dias OK não são "
+    "tocados.\n"
     "• Exportar mensais: gera o CSV do trabalho; não abre o ERP.\n"
     "• Validar trabalho: valida SOMENTE o trabalho escolhido contra os XMLs; "
     "separa NF-e de eventos e mostra faltantes, inválidos, duplicados e "
@@ -127,14 +133,10 @@ AJUDA = (
     "nem altera o trabalho. Use para ver se a rotina funciona nesta máquina.\n"
     "• Diagnóstico: gera um ZIP com logs, estado, trabalho e trecho do log do "
     "ERP para enviar ao suporte quando aparecer um erro desconhecido.\n"
-    "• Reconferir Suspeitos: procura dias SEM REGISTROS/FALHA que na verdade "
-    "tem XML no acervo, manifesto ou staging (é o que acontece quando o ERP "
-    "perde a conexão e a pesquisa volta vazia). Mostra a lista e, se você "
-    "confirmar, devolve esses dias para PENDENTE. Nada é apagado.\n"
-    "• Atualizações: em Configurações, informe o repositório do GitHub "
-    "(dono/repositorio). O painel consulta a última release e, com sua "
-    "confirmação, baixa o BaixadorXML.exe novo e troca o executável. Config, "
-    "trabalhos, manifestos e XMLs não são alterados.\n\n"
+    "• Atualizações: o repositório é fixo no programa. O painel consulta a "
+    "última release e, com sua confirmação, baixa o BaixadorXML.exe novo e "
+    "troca o executável. Config, trabalhos, manifestos e XMLs não são "
+    "alterados.\n\n"
     "Falhas e retentativas:\n"
     "• Quando um dia não bate a conferência (ou o ERP cai), ele fica FALHA e "
     "o staging é mantido.\n"
@@ -605,17 +607,11 @@ class Painel:
         )
         self.btn_retentar.grid(row=0, column=1, sticky="w", padx=(8, 0))
         self.btn_reconferir = tb.Button(
-            acoes, text="Reconferir Sem Registros",
-            command=self._reconferir_sem_registros,
+            acoes, text="Reconferir Dias",
+            command=self._reconferir_dias,
             bootstyle="info-outline",
         )
         self.btn_reconferir.grid(row=0, column=2, sticky="w", padx=(8, 0))
-        self.btn_suspeitos = tb.Button(
-            acoes, text="Reconferir Suspeitos",
-            command=self._reconferir_suspeitos,
-            bootstyle="info-outline",
-        )
-        self.btn_suspeitos.grid(row=0, column=3, sticky="w", padx=(8, 0))
 
         chk_validar = tb.Checkbutton(
             acoes, text="Validar antes de continuar", variable=self.validar_var,
@@ -638,7 +634,7 @@ class Painel:
             self._travar(campo)
         for botao in (self.btn_periodo, b_atualizar, b_exportar,
                       self.btn_continuar, self.btn_retentar,
-                      self.btn_reconferir, self.btn_suspeitos):
+                      self.btn_reconferir):
             self._ocultar(botao)
 
         self._tip(self.combo, "Trabalho = um JSON por base + período. "
@@ -664,17 +660,11 @@ class Painel:
         )
         self._tip(
             self.btn_reconferir,
-            "Reconfere SOMENTE os dias marcados como SEM REGISTROS. Use quando "
-            "um dia sem movimento foi marcado por engano (ERP lento): o dia é "
-            "pesquisado de novo e, se tiver registros, é baixado.",
-        )
-        self._tip(
-            self.btn_suspeitos,
-            "Procura dias marcados SEM REGISTROS (ou FALHA) que na verdade "
-            "tem XML no acervo — o que acontece quando o ERP perde a conexão e "
-            "a pesquisa volta vazia. Mostra a lista e, se você confirmar, "
-            "devolve esses dias para PENDENTE para baixar de novo. Nada é "
-            "apagado.",
+            "Reconfere no ERP os dias SEM REGISTROS e os dias em FALHA que "
+            "têm prova de registros (XML no acervo, manifesto ou staging). "
+            "Mostra a lista com o motivo de cada dia antes de começar; se "
+            "confirmar, pesquisa esses dias de novo e baixa o que tiver. "
+            "Nada é apagado e os dias já OK não são tocados.",
         )
         self._tip(
             chk_validar,
@@ -1900,8 +1890,13 @@ class Painel:
             f"retentar falhas {t.json_path.name} ({lote or 'todas'})",
         )
 
-    def _reconferir_sem_registros(self) -> None:
-        """Reconfere SOMENTE os dias marcados como SEM REGISTROS."""
+    def _reconferir_dias(self) -> None:
+        """Reconfere num so passo: dias SEM REGISTROS + FALHA com prova.
+
+        Antes eram dois botoes quase iguais ("Reconferir Sem Registros" e
+        "Reconferir Suspeitos"). Agora a lista e montada uma vez, mostrada com
+        o motivo de cada dia, e os dias escolhidos vao direto para o ERP.
+        """
         t = self._trabalho_atual()
         if t is None:
             messagebox.showinfo("Trabalho", "Escolha um trabalho na lista.")
@@ -1910,34 +1905,52 @@ class Painel:
         if base_trab and base_trab != self.base_var.get().strip():
             self.base_var.set(base_trab)
             self.status_var.set(f"Usando a base do trabalho: {base_trab}")
-        sem = t.sem_registros()
-        if not sem:
+        self.status_var.set("Procurando dias para reconferir...")
+        self.raiz.config(cursor="watch")
+        self.raiz.update_idletasks()
+        try:
+            plano = bx.plano_reconferencia(t, self.cfg, None)
+        except Exception as exc:
+            messagebox.showerror("Reconferir dias", f"Falhou:\n{exc}")
+            return
+        finally:
+            self.raiz.config(cursor="")
+        if not plano.dias:
+            self.status_var.set("Nada para reconferir.")
             messagebox.showinfo(
-                "Reconferir sem registros",
-                "Nenhum dia marcado como SEM REGISTROS neste trabalho.",
+                "Reconferir dias",
+                "Nada para reconferir neste trabalho:\n\n"
+                "• nenhum dia marcado como SEM REGISTROS;\n"
+                "• nenhum dia em FALHA com prova de registros (XML no acervo, "
+                "manifesto ou staging).",
             )
             return
+
         lote = max(0, int(self.lote_var.get()))
-        selecionados = sem[:lote] if lote > 0 else list(sem)
-        faixa = ", ".join(bx.fmt_date(d) for d in selecionados[:8])
-        if len(selecionados) > 8:
-            faixa += f"... (+{len(selecionados) - 8})"
+        selecionados = plano.dias[:lote] if lote > 0 else list(plano.dias)
+        linhas = []
+        for d in selecionados[:20]:
+            linhas.append(f"• {bx.fmt_date(d)} — {plano.motivo(d)}")
+        if len(selecionados) > 20:
+            linhas.append(f"... e mais {len(selecionados) - 20} dia(s)")
         detalhes = (
-            f"Vai RECONFERIR somente os dias marcados como SEM REGISTROS:\n"
-            f"{t.json_path.name}\n"
-            f"Dias sem registros no trabalho: {len(sem)}\n"
-            f"Esta rodada: {len(selecionados)} dia(s) — {faixa}.\n"
-            "Cada dia é pesquisado de novo no ERP. Se tiver registros, é "
-            "baixado normalmente; se continuar zerado, é reconfirmado antes "
-            "de aceitar."
+            f"Reconferir no ERP {len(selecionados)} dia(s) do trabalho:\n"
+            f"{t.json_path.name}\n\n"
+            f"Sem registros: {plano.sem_registros}  ·  "
+            f"Falhas com prova: {plano.falhas}  ·  "
+            f"Suspeitos (XML já existe): {plano.suspeitos}\n\n"
+            + "\n".join(linhas)
+            + "\n\nCada dia é pesquisado de novo no ERP. Se tiver registros, é "
+            "baixado; se continuar zerado, é reconfirmado antes de aceitar."
         )
-        if not self._confirmar_inicio("Reconferir sem registros", detalhes):
+        if not self._confirmar_inicio("Reconferir dias", detalhes):
             return
-        args = ["--trabalho", str(t.json_path), "--sem-registros",
-                "--limite", str(lote)]
+        args = ["--trabalho", str(t.json_path), "--reconferir"]
+        if lote > 0:
+            args += ["--limite", str(lote)]
         self._rodar(
             args,
-            f"reconferir sem registros {t.json_path.name} ({lote or 'todos'})",
+            f"reconferir {len(selecionados)} dia(s) de {t.json_path.name}",
         )
 
     def _contar_acervo(self) -> None:
@@ -2417,74 +2430,6 @@ class Painel:
             marco_path.write_text(str(time.time()), encoding="utf-8")
         except OSError:
             pass
-
-    def _reconferir_suspeitos(self) -> None:
-        """Acha e reabre dias SEM REGISTROS/FALHA que tem XML no acervo."""
-        t = self._trabalho_atual()
-        if t is None:
-            messagebox.showinfo("Trabalho", "Escolha um trabalho na lista.")
-            return
-        if not messagebox.askyesno(
-            "Reconferir suspeitos",
-            "Vou procurar dias marcados SEM REGISTROS (ou FALHA) que na verdade "
-            "tem XML no acervo, manifesto ou staging — o que acontece quando o "
-            "ERP perde a conexão e a pesquisa volta vazia.\n\n"
-            f"Trabalho: {t.json_path.name}\n\n"
-            "A busca é somente leitura nesta etapa. Continuar?",
-        ):
-            return
-        self.status_var.set("Procurando dias suspeitos...")
-        self.raiz.config(cursor="watch")
-        self.raiz.update_idletasks()
-        try:
-            suspeitas = bx.detectar_sem_registros_suspeitos(t, self.cfg, None)
-        except Exception as exc:
-            messagebox.showerror("Reconferir suspeitos", f"Falhou:\n{exc}")
-            return
-        finally:
-            self.raiz.config(cursor="")
-        if not suspeitas:
-            self.status_var.set("Nenhum dia suspeito.")
-            messagebox.showinfo(
-                "Reconferir suspeitos",
-                "Nenhum dia para reconferir: todo dia SEM REGISTROS/FALHA "
-                "realmente não tem XML no acervo.",
-            )
-            return
-        linhas = [
-            f"• {bx.fmt_date(date.fromisoformat(s.data))} "
-            f"[{s.status}] {s.motivo}"
-            for s in suspeitas[:25]
-        ]
-        if len(suspeitas) > 25:
-            linhas.append(f"... e mais {len(suspeitas) - 25} dia(s)")
-        if not messagebox.askyesno(
-            "Reconferir suspeitos",
-            f"{len(suspeitas)} dia(s) com prova de que tem registros:\n\n"
-            + "\n".join(linhas)
-            + "\n\nDevolver esses dias para PENDENTE? Depois use "
-            "'Continuar Trabalho' para pesquisar de novo no ERP.\n"
-            "(Nada é apagado: manifesto e staging continuam.)",
-        ):
-            self.status_var.set(
-                f"{len(suspeitas)} dia(s) suspeito(s); nenhum foi alterado."
-            )
-            return
-        try:
-            n = bx.reabrir_suspeitos(t, suspeitas, None)
-        except Exception as exc:
-            messagebox.showerror("Reconferir suspeitos", f"Falhou:\n{exc}")
-            return
-        self._refresh_trabalhos()
-        self.status_var.set(
-            f"{n} dia(s) voltaram para PENDENTE. Use 'Continuar Trabalho'."
-        )
-        messagebox.showinfo(
-            "Reconferir suspeitos",
-            f"{n} dia(s) voltaram para PENDENTE.\n\n"
-            "Agora clique em 'Continuar Trabalho' para pesquisar esses dias de "
-            "novo no ERP.",
-        )
 
     def _diagnostico(self) -> None:
         """Gera o pacote de diagnostico sem iniciar um processamento."""
