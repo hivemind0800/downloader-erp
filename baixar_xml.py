@@ -8587,6 +8587,22 @@ def detectar_sem_registros_suspeitos(
     """
     out: list[Suspeita] = []
     pasta = pasta_do_trabalho(trabalho, cfg)
+    # A base dos manifestos/staging e a do TRABALHO, nao a do config: o
+    # operador pode estar com outra base selecionada no painel, e ai os
+    # manifestos do dia nao seriam encontrados (foi o que fez um dia FALHA com
+    # 576 arquivos ficar de fora da lista).
+    base = str(trabalho.data.get("base") or cfg.base or "")
+    situacao = str(cfg.situacao or "")
+    # Mesma pasta de staging que o download usa para este trabalho.
+    cfg_trab = cfg
+    if str(cfg.base or "") != base:
+        try:
+            import copy
+
+            cfg_trab = copy.copy(cfg)
+            cfg_trab.base = base
+        except Exception:
+            cfg_trab = cfg
     # Indice por mes: le cada pasta de mes UMA vez e reaproveita para todos os
     # dias. Sem isso, cada dia varria o mes inteiro de novo (86 dias do mesmo
     # mes davam ~18 minutos travado na interface).
@@ -8617,7 +8633,7 @@ def detectar_sem_registros_suspeitos(
         # registros). Vale para SEM REGISTROS (zero falso) e para FALHA (o dia
         # tinha registros e o save foi interrompido no meio).
         try:
-            man = Manifesto.para(cfg.base, d, cfg.situacao)
+            man = Manifesto.para(base, d, situacao)
             docs = safe_int(man.data.get("marcados"))
             total_man = len(man.data.get("arquivos") or [])
             if docs > 0:
@@ -8635,7 +8651,7 @@ def detectar_sem_registros_suspeitos(
             pass
         # 2) staging tem arquivos
         try:
-            stg = pasta_staging(cfg, d)
+            stg = pasta_staging(cfg_trab, d)
             if stg.exists():
                 n, _tam = contar_xmls(stg)
                 if n > 0:
@@ -9636,6 +9652,14 @@ def main(argv: Optional[list[str]] = None) -> int:
             if trabalho is None:
                 log.error("Nenhum trabalho encontrado.")
                 return 2
+            # Mesma regra do fluxo normal: a base do trabalho manda.
+            base_trab = str(trabalho.data.get("base") or "").strip()
+            if base_trab and base_trab != cfg.base:
+                log.warn(
+                    f"Usando a base do trabalho: {base_trab} "
+                    f"(config estava {cfg.base})."
+                )
+                cfg.base = base_trab
             print(f"Trabalho: {trabalho.json_path.name}")
             print(
                 "Procurando dias SEM REGISTROS e FALHA que valem reconferir..."
@@ -9673,10 +9697,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                 ):
                     return 3
             ABORTADOR.iniciar(getattr(cfg, "atalho_abortar", "F12"))
-            if not erp.hwnd:
-                erp.localizar()
+            # `estado`/`erp` sao criados mais abaixo, no fluxo normal. Aqui o
+            # `--reconferir` retorna antes disso, entao precisa dos proprios.
+            estado_rec = Estado()
+            erp_rec = ERP(cfg, log)
+            if not erp_rec.hwnd:
+                erp_rec.localizar()
             executar_lote(
-                erp, None, estado, cfg, log, plano.dias,
+                erp_rec, None, estado_rec, cfg, log, plano.dias,
                 teste=args.teste,
                 forcar=True,
                 interativo=False,
@@ -9685,6 +9713,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 0
         except Exception as exc:
             log.error(f"Falha ao reconferir: {exc}")
+            log.traceback()
             return 2
         finally:
             log.close()
@@ -9755,6 +9784,15 @@ def main(argv: Optional[list[str]] = None) -> int:
             if t is None:
                 log.error("Nenhum trabalho encontrado em " + str(TRABALHOS_DIR))
                 return 2
+            # Usa a base do TRABALHO: o config pode estar com outra base
+            # selecionada, e ai manifesto/staging/acervo nao seriam achados.
+            base_trab = str(t.data.get("base") or "").strip()
+            if base_trab and base_trab != cfg.base:
+                log.warn(
+                    f"Usando a base do trabalho: {base_trab} "
+                    f"(config estava {cfg.base})."
+                )
+                cfg.base = base_trab
             limite = args.limite if args.limite is not None else cfg.limite_periodo
             if args.dias:
                 # Lista explicita (usada pelo "Reconferir dias" do painel): so

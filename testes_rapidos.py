@@ -288,6 +288,21 @@ checar(
 )
 checar("plano dias ordenados", plano.dias == sorted(plano.dias))
 
+# base do CONFIG diferente da base do trabalho: os manifestos do trabalho tem
+# que ser encontrados do mesmo jeito (bug: procurava pela base do config e o
+# dia FALHA com manifestos ficava de fora)
+cfg_errada = bx.Config()
+cfg_errada.base = "outra_base"
+cfg_errada.pasta_xml = tmp / "acervo"
+plano2 = bx.plano_reconferencia(
+    trab_rec, cfg_errada, None, verificar_acervo=False
+)
+checar(
+    "plano usa a base do trabalho, nao a do config",
+    date(2025, 3, 22) in plano2.dias,
+    str([bx.fmt_date(d) for d in plano2.dias]),
+)
+
 # ---------------------------------------------------- instalador nativo
 base_inst = tmp / "Pasta Ação Baixador"
 base_inst.mkdir(parents=True, exist_ok=True)
@@ -305,6 +320,33 @@ checar(
     alvo.read_text(encoding="utf-8") == "NOVO",
 )
 checar("esperar_processo pid inexistente", atu.esperar_processo(999999, timeout=1) is True)
+
+# ------------------------------------- sem funcoes duplicadas no modulo
+# (uma `def aplicar` antiga sobrescrevia a nova e chamava _script_troca, que
+#  nao existia mais -> "name '_script_troca' is not defined" no painel)
+import ast
+import collections
+
+for arquivo in ("atualizacao.py", "painel.py", "baixar_xml.py", "binario.py"):
+    caminho = Path(__file__).resolve().parent / arquivo
+    arvore = ast.parse(caminho.read_text(encoding="utf-8"))
+    nomes = [
+        n.name for n in arvore.body
+        if isinstance(n, (ast.FunctionDef, ast.ClassDef))
+    ]
+    repetidos = [n for n, c in collections.Counter(nomes).items() if c > 1]
+    checar(f"sem funcoes duplicadas em {arquivo}", not repetidos, str(repetidos))
+
+checar(
+    "aplicar() usa o instalador (nao .bat)",
+    "_script_troca" not in Path(__file__).resolve().parent.joinpath(
+        "atualizacao.py"
+    ).read_text(encoding="utf-8"),
+)
+checar(
+    "aplicar() trata elevacao/UAC",
+    hasattr(atu, "_shell_executar") and hasattr(atu, "_esta_elevado"),
+)
 
 print()
 if falhas:

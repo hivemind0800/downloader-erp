@@ -40,6 +40,8 @@ def main() -> int:
     # depender da pagina de codigo do console com caminhos acentuados.
     if "--aplicar-atualizacao" in args:
         _esconder_console()
+        from pathlib import Path
+
         import atualizacao as atu
 
         try:
@@ -48,9 +50,10 @@ def main() -> int:
             pid = 0
         alvo = _arg("--alvo")
         if not alvo:
+            atu._log_instalacao("--aplicar-atualizacao sem --alvo")
             return 2
-        from pathlib import Path
-
+        # Executa a troca e registra o resultado no log; se falhar, reabre o
+        # programa antigo para o operador nao ficar sem nada na tela.
         return atu.executar_instalacao(pid, Path(alvo))
 
     if args:

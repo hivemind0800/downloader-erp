@@ -425,6 +425,66 @@ def executar_instalacao(
     return 0
 
 
+def _esta_elevado() -> bool:
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _shell_executar(exe: Path, argumentos: list[str], log_detalhe: str = "") -> bool:
+    """Inicia um executavel que pode pedir elevacao (UAC).
+
+    O BaixadorXML.exe e compilado com `--uac-admin`. Quando o painel JA esta
+    elevado (o caso normal), o processo filho herda o token e sobe direto.
+    Quando nao esta, `subprocess.Popen` falha com WinError 740 ("requer
+    elevacao") e ai a elevacao e pedida ao Shell do Windows (`runas`).
+
+    Devolve True se conseguiu disparar.
+    """
+    # 1) Caminho rapido: ja elevado, o filho herda a permissao.
+    if os.name == "nt" and _esta_elevado():
+        try:
+            subprocess.Popen(
+                [str(exe), *argumentos],
+                cwd=str(Path(exe).parent),
+                close_fds=True,
+            )
+            _log_instalacao(f"instalador iniciado (ja elevado): {exe.name}")
+            return True
+        except OSError as exc:
+            _log_instalacao(f"Popen direto falhou ({exc}); tentando runas")
+
+    # 2) Pedindo elevacao ao Shell (mostra o UAC).
+    try:
+        r = ctypes.windll.shell32.ShellExecuteW(
+            None,
+            "runas",
+            str(exe),
+            subprocess.list2cmdline(argumentos),
+            str(Path(exe).parent),
+            1,  # SW_SHOWNORMAL
+        )
+        if int(r) > 32:
+            _log_instalacao(
+                f"instalador elevado iniciado: {exe.name} {log_detalhe}"
+            )
+            return True
+        if int(r) == 1223:
+            _log_instalacao("UAC cancelado pelo usuario")
+        elif int(r) == 5:
+            _log_instalacao("acesso negado ao iniciar o instalador (codigo 5)")
+        else:
+            _log_instalacao(f"ShellExecuteW retornou {r}")
+    except Exception as exc:
+        _log_instalacao(f"ShellExecuteW levantou {exc!r}")
+
+    # Nao ha terceiro caminho: `cmd /c start` responde sucesso mesmo quando
+    # nada e executado, e um falso "iniciado" faria o painel fechar sem trocar
+    # nada. Melhor devolver False e avisar o operador.
+    return False
+
+
 def aplicar(exe_baixado: Path, alvo: Optional[Path] = None) -> Path:
     """Inicia a troca do EXE pelo proprio arquivo baixado.
 
@@ -443,58 +503,20 @@ def aplicar(exe_baixado: Path, alvo: Optional[Path] = None) -> Path:
         raise ErroAtualizacao("O arquivo baixado nao existe mais; baixe de novo.")
     if not alvo.exists():
         raise ErroAtualizacao(f"Nao encontrei o executavel em {alvo}.")
-    flags = 0
-    if os.name == "nt":
-        # Desanexado: sobrevive ao fechamento deste processo.
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
-            subprocess, "DETACHED_PROCESS", 0
-        )
-    subprocess.Popen(
-        [
-            str(exe_baixado),
-            "--aplicar-atualizacao",
-            "--pid", str(os.getpid()),
-            "--alvo", str(alvo),
-        ],
-        cwd=str(exe_baixado.parent),
-        creationflags=flags,
-        close_fds=True,
-    )
-    _log_instalacao(f"instalador iniciado por {exe_baixado.name}")
-    return exe_baixado
-
-
-def aplicar(exe_baixado: Path, alvo: Optional[Path] = None) -> Path:
-    """Prepara a troca do EXE. Retorna o .bat gerado.
-
-    Quem chama deve encerrar o programa logo em seguida (o .bat espera o
-    processo atual terminar, troca o arquivo e abre a versao nova).
-    """
-    alvo = Path(alvo) if alvo else exe_atual()
-    if alvo is None:
+    # O EXE novo e o instalador: ele espera o processo atual sair, troca o
+    # arquivo e reabre o programa.
+    argumentos = [
+        "--aplicar-atualizacao",
+        "--pid", str(os.getpid()),
+        "--alvo", str(alvo),
+    ]
+    if not _shell_executar(exe_baixado, argumentos, f"pid={os.getpid()}"):
         raise ErroAtualizacao(
-            "Este programa esta rodando pelo codigo-fonte (nao e um EXE), "
-            "entao nao da para trocar o executavel sozinho. Baixe a release "
-            "e use o novo BaixadorXML.exe."
+            "Não consegui iniciar o instalador da atualização.\n"
+            "Feche o programa e abra manualmente o arquivo baixado:\n"
+            f"{exe_baixado}"
         )
-    exe_baixado = Path(exe_baixado)
-    if not exe_baixado.exists():
-        raise ErroAtualizacao("O arquivo baixado nao existe mais; baixe de novo.")
-    if not alvo.exists():
-        raise ErroAtualizacao(f"Nao encontrei o executavel em {alvo}.")
-    bat = _script_troca(os.getpid(), alvo, exe_baixado)
-    flags = 0
-    if os.name == "nt":
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
-            subprocess, "DETACHED_PROCESS", 0
-        )
-    subprocess.Popen(
-        ["cmd", "/c", str(bat)],
-        cwd=str(bat.parent),
-        creationflags=flags,
-        close_fds=True,
-    )
-    return bat
+    return exe_baixado
 
 
 def verificar_e_baixar(

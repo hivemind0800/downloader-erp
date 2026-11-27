@@ -2415,9 +2415,12 @@ class Painel:
             messagebox.showerror(
                 "Atualizações",
                 f"Não consegui aplicar a atualização:\n{exc}\n\n"
-                f"O arquivo baixado está em:\n{caminho}",
+                f"O arquivo baixado está em:\n{caminho}\n\n"
+                "O programa continua aberto na versão atual; nada foi alterado.",
             )
             return
+        # O instalador foi disparado. Ele espera este processo sair para trocar
+        # o arquivo. Antes de fechar, avisa como conferir/desfazer.
         self._atu_texto(
             "Atualização pronta: o programa vai fechar e reabrir na versão nova."
         )
@@ -2425,7 +2428,9 @@ class Painel:
             "Atualizando",
             "O programa vai fechar agora, trocar o executável e abrir de "
             "novo.\n\nO EXE atual é mantido como BaixadorXML.exe.old caso "
-            "precise voltar.",
+            "precise voltar.\n\n"
+            "Se alguma coisa falhar, o log fica em:\n"
+            "%TEMP%\\baixador_atualizacao.log",
         )
         # Fecha para liberar o arquivo: o instalador (o proprio EXE novo)
         # espera este processo terminar antes de trocar o arquivo.
