@@ -114,7 +114,14 @@ troca de nome não move nem renomeia nenhuma pasta: o acervo que já existe cont
 **Aba Execução**
 
 - **Novo Período**: de/até, **Novo trabalho (novo JSON)** e o botão em destaque
-  **Criar / Continuar Período**.
+  **Criar / Continuar Período**. Os campos de data têm **calendário** (clique no ícone de
+  calendário, ou seta para baixo) e aceitam **vários formatos digitados**: `01/01/2021`,
+  `01-01-2021`, `01.01.2021` e `01012021` (também `hoje`, `ontem`). O texto é normalizado para
+  `dd/mm/aaaa` ao sair do campo, e uma data impossível (ex.: `32/01/2021`) fica marcada em
+  vermelho.
+  No calendário: **clique no título** (“Março 2021”) para abrir a **lista de meses do ano** e
+  pular de ano/mês rápido; **setas simples** andam um mês e **setas duplas** um ano. Clicar
+  **fora** do calendário (ou `Esc`) fecha sem alterar a data.
 - **Trabalho Existente**: escolha o JSON, **Atualizar**, **Exportar Mensais** e uma linha com a
   Instância e o período do trabalho.
 - **Progresso**: barra com a porcentagem concluída e badges Total, OK, Pendentes, Falhas,
@@ -852,7 +859,8 @@ Se a rotina não funcionar:
 CLI útil: `--base`, `--pasta`, `--situacao`, `--situacao-indice`, `--limite`, `--teste`,
 `--data`, `--trabalho`, `--continuar`, `--de/--ate`, `--config`, `--diagnostico`,
 `--conferir`, `--todos`, `--sem-conferir`, `--falhas`, `--retentativas`, `--contar`,
-`--erp`.
+`--erp`. As opções de data (`--data`, `--de`, `--ate`, `--dias`) aceitam
+`01/01/2021`, `01-01-2021`, `01.01.2021` e `01012021`.
 
 ## Como testar falhas de conexão e diálogos
 

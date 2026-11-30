@@ -129,20 +129,96 @@ def fmt_date(d: date) -> str:
     return d.strftime("%d/%m/%Y")
 
 
-def parse_date_arg(value: str) -> date:
-    value = value.strip().lower()
-    today = date.today()
-    if value in ("hoje", "today"):
-        return today
-    if value in ("ontem", "yesterday"):
-        return today - timedelta(days=1)
-    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d", "%d%m%Y"):
+def _fmt_se_possivel(texto) -> str:
+    """Devolve dd/mm/aaaa quando o texto e uma data; senao devolve como veio.
+
+    Usado para mostrar no painel valores do config.json gravados em outros
+    formatos (01012021, 30-06-2021), sem esconder o que o operador digitou.
+    """
+    bruto = str(texto or "")
+    valor = normalizar_data(bruto)
+    return fmt_date(valor) if valor is not None else bruto
+
+
+# Formatos aceitos para digitar/colar uma data. A ordem importa: os formatos
+# de 4 digitos vem antes do compacto de 8 digitos para "01012021" cair certo
+# em dd/mm/aaaa (e nao em aaaa/mm/dd).
+FORMATOS_DATA = (
+    "%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y", "%d %m %Y",
+    "%d/%m/%y", "%d-%m-%y", "%d.%m.%y",
+    "%Y-%m-%d", "%Y/%m/%d",
+    "%d%m%Y", "%d%m%y",
+    "%d/%m", "%d-%m", "%d%m",   # ano ausente: usa o ano corrente
+    "%d/%m/%Y %H:%M", "%d-%m-%Y %H:%M", "%d/%m/%Y %H:%M:%S",
+)
+
+
+def normalizar_data(texto: str, *, padrao: Optional[date] = None) -> Optional[date]:
+    """Converte texto livre em date. Devolve None quando nao da para entender.
+
+    Aceita 01/01/2021, 01-01-2021, 01.01.2021, 01012021, 2021-01-01,
+    1/1/2021, 01/01 (ano atual), "hoje", "ontem" e "amanha". Espacos e
+    pontuacao sobrando sao ignorados. Quando o dia nao existe naquele mes
+    (31/06) NAO ajusta: devolve None, para quem chama decidir.
+    """
+    bruto = str(texto or "").strip()
+    if not bruto:
+        return None
+    hoje = date.today()
+    chave = norm_text(bruto)
+    apelidos = {
+        "hoje": hoje, "today": hoje,
+        "ontem": hoje - timedelta(days=1), "yesterday": hoje - timedelta(days=1),
+        "amanha": hoje + timedelta(days=1), "tomorrow": hoje + timedelta(days=1),
+    }
+    if chave in apelidos:
+        return apelidos[chave]
+    if padrao is not None and chave in ("", "mesmo dia"):
+        return padrao
+    # Separa data e hora e mantem a data; a hora do ERP e sempre 00:00.
+    texto_limpo = re.sub(r"\s+", " ", bruto)
+    candidatos = [texto_limpo, texto_limpo.split(" ")[0]]
+    # So digitos (01012021 / 112021 / 10121): deixa o strptime decidir.
+    digitos = re.sub(r"\D", "", texto_limpo.split(" ")[0])
+    if digitos and digitos == texto_limpo.split(" ")[0].strip():
+        candidatos.append(digitos)
+    for candidato in candidatos:
+        for fmt in FORMATOS_DATA:
+            try:
+                valor = datetime.strptime(candidato, fmt)
+            except ValueError:
+                continue
+            if "%Y" not in fmt and "%y" not in fmt:
+                valor = valor.replace(year=hoje.year)
+            return valor.date()
+    # 1/1/2021 (sem zero a esquerda) nao casa com %d/%m/%Y em versoes antigas
+    # do strptime no Windows: normaliza os numeros e tenta de novo.
+    m = re.match(r"^(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{2,4})$", texto_limpo)
+    if m:
+        d, mo, a = (int(x) for x in m.groups())
+        if a < 100:
+            a += 2000 if a < 70 else 1900
         try:
-            return datetime.strptime(value, fmt).date()
+            return date(a, mo, d)
         except ValueError:
-            pass
+            return None
+    m = re.match(r"^(\d{1,2})[/\-.](\d{1,2})$", texto_limpo)
+    if m:
+        d, mo = (int(x) for x in m.groups())
+        try:
+            return date(hoje.year, mo, d)
+        except ValueError:
+            return None
+    return None
+
+
+def parse_date_arg(value: str) -> date:
+    valor = normalizar_data(value)
+    if valor is not None:
+        return valor
     raise argparse.ArgumentTypeError(
-        f"Data invalida: {value!r}. Use dd/mm/aaaa (ex.: 16/11/2026)."
+        f"Data invalida: {value!r}. Use dd/mm/aaaa, dd-mm-aaaa ou ddmmaaaa "
+        "(ex.: 16/11/2026, 16-11-2026 ou 16112026)."
     )
 
 

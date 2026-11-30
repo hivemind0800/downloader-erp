@@ -9,6 +9,7 @@ badges e log colorido. Nenhuma regra de negocio foi alterada.
 """
 from __future__ import annotations
 
+import calendar
 import ctypes
 import json
 import os
@@ -66,6 +67,10 @@ TEMA = "flatly"          # claro (padrao)
 TEMA_ESCURO = TEMA in ("darkly", "superhero", "cyborg", "vapor", "solar")
 
 TAXA_ESTIMADA = {1: 0.50, 2: 0.95, 3: 1.40, 4: 1.65, 5: 1.85}
+MESES_PAINEL = (
+    "", "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
+    "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro",
+)
 BLOCO_OPCOES = (
     ("Dia a dia", "dia"),
     ("7 em 7 dias", "7"),
@@ -167,6 +172,563 @@ AJUDA = (
     "• se um dia falhar, o staging fica e a próxima rodada retoma;\n"
     "• Parar encerra o processo, mas o save no ERP pode continuar."
 )
+
+
+def cores_do_tema(widget) -> dict:
+    """Cores do tema ativo (ttkbootstrap) com fallback para o tema claro.
+
+    Usado pelo calendario e pelo campo de data para nao destoar do resto da
+    janela: fundo, texto, borda, cor fraca e a cor de destaque (a mesma dos
+    botoes primarios do painel).
+    """
+    padrao = {
+        "fundo": "#ffffff",
+        "texto": "#212529",
+        "fraco": "#95a5a6",
+        "borda": "#d6d6d6",
+        "destaque": "#2c3e50",
+        "hover": "#efefef",
+        "active": "#efefef",
+        "light": "#ECF0F1",
+        "hoje": "#3498db",
+        "erro": "#e74c3c",
+    }
+    try:
+        estilo = widget.winfo_toplevel().style
+        cores = estilo.colors
+        padrao.update(
+            fundo=str(cores.bg),
+            texto=str(cores.fg),
+            fraco=str(cores.secondary),
+            borda=str(cores.border),
+            destaque=str(cores.primary),
+            hover=str(cores.active),
+            active=str(cores.active),
+            light=str(cores.light),
+            hoje=str(cores.info),
+            erro=str(cores.danger),
+        )
+    except Exception:
+        pass
+    return padrao
+
+
+class CalendarioPopup:
+    """Calendario flutuante (modal) com dois modos:
+
+    - **Dias**: grade do mes, com o dia escolhido em destaque;
+    - **Meses**: os 12 meses do ano, para pular de ano/mes rapido.
+
+    O titulo (ex.: "Março 2021") e clicavel e alterna entre os modos; as setas
+    do topo andam um mes, e as setas duplas andam um ano. As cores vem do tema
+    ativo do painel (`cores_do_tema`), para combinar com o resto da janela.
+    """
+
+    DIAS = ("dom", "seg", "ter", "qua", "qui", "sex", "sáb")
+
+    def __init__(
+        self,
+        mestre,
+        inicial: date,
+        *,
+        ao_escolher=None,
+        cores: Optional[dict] = None,
+    ):
+        self.ao_escolher = ao_escolher
+        self.cores = cores or cores_do_tema(mestre)
+        self.fundo = self.cores["fundo"]
+        self.texto = self.cores["texto"]
+        self.fraco = self.cores["fraco"]
+        self.destaque = self.cores["destaque"]
+        self.hover = self.cores["hover"]
+        self.cor_hoje = self.cores["hoje"]
+        self.escolhido: Optional[date] = None
+        self.ano = inicial.year
+        self.mes = inicial.month
+        self.selecionado = inicial
+        self.hoje = date.today()
+        self.modo = "dias"          # "dias" | "meses"
+        self._botoes: dict[date, tk.Label] = {}
+
+        self.janela = tk.Toplevel(mestre)
+        self.janela.wm_overrideredirect(True)
+        try:
+            self.janela.attributes("-topmost", True)
+        except Exception:
+            pass
+        self.janela.configure(
+            bg=self.fundo, highlightthickness=1,
+            highlightbackground=self.cores["borda"],
+        )
+        self.janela.bind("<Escape>", lambda _e: self.fechar())
+        # Fecha ao clicar fora. Com grab_set, o clique fora do popup chega
+        # neste toplevel; o teste de coordenadas separa dentro de fora (o
+        # bind no toplevel tambem recebe os cliques dos filhos, via bindtags).
+        self.janela.bind("<ButtonPress-1>", self._clique)
+        self.janela.bind("<ButtonPress-3>", self._clique)
+        # Alt+Tab para outro programa tambem fecha o calendario. O teste
+        # evita fechar quando o foco so passou para um filho do popup.
+        self.janela.bind("<FocusOut>", self._perdeu_foco)
+
+        self.corpo = tk.Frame(self.janela, bg=self.fundo, padx=14, pady=12)
+        self.corpo.pack(fill="both", expand=True)
+
+        self._montar_topo()
+        self.grade = tk.Frame(self.corpo, bg=self.fundo)
+        self.grade.pack(fill="both", expand=True)
+        self._desenhar()
+        self._posicionar(mestre)
+        try:
+            self.janela.grab_set()
+        except Exception:
+            pass
+        self.janela.focus_force()
+
+    def _clique(self, evento=None) -> None:
+        """Clique com o botao esquerdo/direito: fecha se foi fora do popup.
+
+        Quando o popup ainda nao esta mapeado (clique que o abriu) ou o clique
+        veio sem coordenadas de tela, mantem aberto; senao compara as
+        coordenadas com a area da janela.
+        """
+        if evento is None:
+            return
+        try:
+            if not self.janela.winfo_exists() or not self.janela.winfo_ismapped():
+                return
+            x_root = float(getattr(evento, "x_root", 0) or 0)
+            y_root = float(getattr(evento, "y_root", 0) or 0)
+            if x_root <= 0 and y_root <= 0:
+                return
+            x0 = self.janela.winfo_rootx()
+            y0 = self.janela.winfo_rooty()
+            x1 = x0 + self.janela.winfo_width()
+            y1 = y0 + self.janela.winfo_height()
+            dentro = x0 <= x_root < x1 and y0 <= y_root < y1
+        except Exception:
+            return
+        if not dentro:
+            self.fechar()
+
+    def _perdeu_foco(self, _evento=None) -> None:
+        """Fecha quando o foco vai para outra janela (ex.: Alt+Tab)."""
+        try:
+            foco = self.janela.focus_displayof() or ""
+        except Exception:
+            foco = ""
+        if foco.startswith(str(self.janela)):
+            return
+        self.fechar()
+
+    # ---- construcao ------------------------------------------------------
+    def _botao_seta(self, pai, glifo: str, comando) -> tk.Label:
+        alvo = tk.Label(
+            pai, text=glifo, bg=self.fundo, fg=self.destaque,
+            font=("Segoe UI", 11, "bold"), cursor="hand2", padx=4,
+        )
+        alvo.pack(side="right", padx=(4, 0))
+        alvo.bind("<Button-1>", lambda _e: comando())
+        alvo.bind(
+            "<Enter>",
+            lambda _e: alvo.configure(fg=self.texto, bg=self.hover),
+        )
+        alvo.bind(
+            "<Leave>",
+            lambda _e: alvo.configure(fg=self.destaque, bg=self.fundo),
+        )
+        return alvo
+
+    def _montar_topo(self) -> None:
+        self.topo = tk.Frame(self.corpo, bg=self.fundo)
+        self.topo.pack(fill="x", pady=(0, 8))
+
+        # Titulo clicavel: alterna dias <-> meses do ano.
+        self.lbl_mes = tk.Label(
+            self.topo, text="", bg=self.fundo, fg=self.texto,
+            font=("Segoe UI", 12, "bold"), anchor="w", cursor="hand2",
+            padx=2,
+        )
+        self.lbl_mes.pack(side="left")
+        self.lbl_mes.bind("<Button-1>", lambda _e: self.alternar_modo())
+        self.lbl_mes.bind(
+            "<Enter>", lambda _e: self.lbl_mes.configure(fg=self.destaque)
+        )
+        self.lbl_mes.bind(
+            "<Leave>", lambda _e: self.lbl_mes.configure(fg=self.texto)
+        )
+        self._tip_titulo = Tooltip(
+            self.lbl_mes,
+            "Clique no título para ver os meses do ano (pula de ano rápido). "
+            "Setas simples: um mês. Setas duplas: um ano.",
+        )
+
+        # Setas a direita: « ano anterior | < mes anterior | > mes seguinte |
+        # » ano seguinte. Empacotadas da direita para a esquerda.
+        self._botao_seta(self.topo, "»", lambda: self._mudar_ano(1))
+        self._botao_seta(self.topo, ">", lambda: self._mudar_mes(1))
+        self._botao_seta(self.topo, "<", lambda: self._mudar_mes(-1))
+        self._botao_seta(self.topo, "«", lambda: self._mudar_ano(-1))
+
+        self.semana = tk.Frame(self.corpo, bg=self.fundo)
+        self.semana.pack(fill="x")
+        for i, nome in enumerate(self.DIAS):
+            tk.Label(
+                self.semana, text=nome.upper(), bg=self.fundo, fg=self.fraco,
+                font=("Segoe UI", 8), width=4,
+            ).grid(row=0, column=i, pady=(0, 4))
+
+    def alternar_modo(self, modo: Optional[str] = None) -> None:
+        """Troca entre a grade de dias e a lista de meses do ano."""
+        if modo is None:
+            modo = "meses" if self.modo == "dias" else "dias"
+        self.modo = modo
+        self._desenhar()
+
+    def _mudar_mes(self, passo: int) -> None:
+        total = (self.ano * 12 + self.mes - 1) + passo
+        self.ano, self.mes = divmod(total, 12)
+        self.mes += 1
+        self._desenhar()
+
+    def _mudar_ano(self, passo: int) -> None:
+        self.ano += passo
+        self._desenhar()
+
+    def _escolher_mes(self, mes: int) -> None:
+        self.mes = mes
+        self.modo = "dias"
+        self._desenhar()
+
+    def _desenhar(self) -> None:
+        self._desenhar_titulo()
+        for filho in self.grade.winfo_children():
+            filho.destroy()
+        self._botoes.clear()
+        if self.modo == "meses":
+            self.semana.pack_forget()
+            self._desenhar_meses()
+        else:
+            if not self.semana.winfo_ismapped():
+                self.semana.pack(fill="x", before=self.grade)
+            self._desenhar_dias()
+        self._redimensionar()
+
+    def _desenhar_titulo(self) -> None:
+        if self.modo == "meses":
+            texto = f"{self.ano}"
+        else:
+            texto = f"{MESES_PAINEL[self.mes]} {self.ano}"
+        self.lbl_mes.configure(text=texto)
+
+    def _redimensionar(self) -> None:
+        """Ajusta a janela ao conteudo ao trocar entre dias e meses."""
+        try:
+            self.janela.update_idletasks()
+            larg = max(self.janela.winfo_reqwidth(), 300)
+            alt = self.janela.winfo_reqheight()
+            x = getattr(self, "_x", None) or self.janela.winfo_rootx()
+            y = getattr(self, "_y", None) or self.janela.winfo_rooty()
+            tela_w = self.janela.winfo_screenwidth()
+            tela_h = self.janela.winfo_screenheight()
+            x = max(0, min(x, tela_w - larg - 8))
+            if y + alt > tela_h - 8:
+                y = max(0, tela_h - alt - 8)
+            self.janela.geometry(f"{larg}x{alt}+{x}+{y}")
+            self._x, self._y = x, y
+        except Exception:
+            pass
+
+    def _desenhar_meses(self) -> None:
+        """12 meses do ano, 3 por linha; o mes atual fica em destaque."""
+        # 4 linhas x 3 colunas ocupando o mesmo espaco da grade de dias.
+        for linha in range(4):
+            self.grade.rowconfigure(linha, weight=1, uniform="mes")
+        for coluna in range(3):
+            self.grade.columnconfigure(coluna, weight=1, uniform="mes")
+        for indice in range(12):
+            mes = indice + 1
+            nome = ("Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
+                    "Julho", "Agosto", "Setembro", "Outubro", "Novembro",
+                    "Dezembro")[indice]
+            atual = mes == self.mes
+            selecionado = atual and self.selecionado.year == self.ano
+            if selecionado:
+                bg, fg = self.destaque, "#ffffff"
+            elif atual:
+                bg, fg = self.fundo, self.destaque
+            else:
+                bg, fg = self.fundo, self.texto
+            lbl = tk.Label(
+                self.grade, text=nome, bg=bg, fg=fg,
+                font=("Segoe UI", 10,
+                      "bold" if (selecionado or atual) else "normal"),
+                cursor="hand2", padx=6, pady=8,
+            )
+            lbl.grid(
+                row=indice // 3, column=indice % 3, padx=3, pady=3,
+                sticky="nsew",
+            )
+            if not selecionado:
+                lbl.bind(
+                    "<Enter>",
+                    lambda _e, w=lbl, f=fg, b=bg: w.configure(
+                        bg=self.hover, fg=f if f != b else self.texto
+                    ),
+                )
+                lbl.bind(
+                    "<Leave>",
+                    lambda _e, w=lbl, b=bg, f=fg: w.configure(bg=b, fg=f),
+                )
+            lbl.bind("<Button-1>", lambda _e, m=mes: self._escolher_mes(m))
+
+    def _desenhar_dias(self) -> None:
+        cal = calendar.Calendar(firstweekday=6)  # domingo primeiro
+        for linha, semana in enumerate(cal.monthdatescalendar(self.ano, self.mes)):
+            for coluna, dia in enumerate(semana):
+                do_mes = dia.month == self.mes
+                escolhido = dia == self.selecionado
+                eh_hoje = dia == self.hoje and do_mes
+                if escolhido:
+                    bg, fg = self.destaque, "#ffffff"
+                elif eh_hoje:
+                    bg, fg = self.fundo, self.cor_hoje
+                elif do_mes:
+                    bg, fg = self.fundo, self.texto
+                else:
+                    bg, fg = self.fundo, self.cores["borda"]
+                lbl = tk.Label(
+                    self.grade, text=str(dia.day), bg=bg, fg=fg, width=4,
+                    font=("Segoe UI", 10,
+                          "bold" if (escolhido or eh_hoje) else "normal"),
+                    cursor="hand2", padx=2, pady=4,
+                )
+                lbl.grid(row=linha, column=coluna, padx=1, pady=1)
+                if not escolhido:
+                    lbl.bind(
+                        "<Enter>",
+                        lambda _e, w=lbl, f=fg, b=bg: w.configure(
+                            bg=self.hover, fg=f if f != b else self.texto
+                        ),
+                    )
+                    lbl.bind(
+                        "<Leave>",
+                        lambda _e, w=lbl, b=bg, f=fg: w.configure(bg=b, fg=f),
+                    )
+                lbl.bind("<Button-1>", lambda _e, d=dia: self._escolher(d))
+                self._botoes[dia] = lbl
+
+        # Rodape: hoje + atalhos de teclado.
+        if not hasattr(self, "rodape"):
+            self.rodape = tk.Frame(self.corpo, bg=self.fundo)
+            self.rodape.pack(fill="x", pady=(8, 0))
+            self.b_hoje = tk.Label(
+                self.rodape, text="Hoje", bg=self.fundo, fg=self.destaque,
+                font=("Segoe UI", 9, "bold"), cursor="hand2",
+            )
+            self.b_hoje.pack(side="left")
+            self.b_hoje.bind("<Button-1>", lambda _e: self._escolher(self.hoje))
+            self.b_hoje.bind(
+                "<Enter>", lambda _e: self.b_hoje.configure(fg=self.texto)
+            )
+            self.b_hoje.bind(
+                "<Leave>", lambda _e: self.b_hoje.configure(fg=self.destaque)
+            )
+            tk.Label(
+                self.rodape, text="Esc cancela", bg=self.fundo, fg=self.fraco,
+                font=("Segoe UI", 8),
+            ).pack(side="right")
+
+    def _posicionar(self, mestre) -> None:
+        try:
+            self.janela.update_idletasks()
+            larg = max(self.janela.winfo_reqwidth(), 300)
+            alt = self.janela.winfo_reqheight()
+            x = mestre.winfo_rootx()
+            y = mestre.winfo_rooty() + mestre.winfo_height() + 4
+            tela_w = self.janela.winfo_screenwidth()
+            tela_h = self.janela.winfo_screenheight()
+            x = max(0, min(x, tela_w - larg - 8))
+            if y + alt > tela_h - 8:
+                y = max(0, mestre.winfo_rooty() - alt - 4)
+            self.janela.geometry(f"{larg}x{alt}+{x}+{y}")
+            # Guarda a posicao para o _redimensionar nao pular de lugar.
+            self._x, self._y = x, y
+        except Exception:
+            pass
+
+    # ---- selecao ---------------------------------------------------------
+    def _escolher(self, dia: date) -> None:
+        self.escolhido = dia
+        if self.ao_escolher is not None:
+            try:
+                self.ao_escolher(dia)
+            except Exception:
+                pass
+        self.fechar()
+
+    def fechar(self) -> None:
+        try:
+            self.janela.grab_release()
+        except Exception:
+            pass
+        try:
+            self.janela.destroy()
+        except Exception:
+            pass
+
+
+class CampoData(tb.Frame if tb is not None else tk.Frame):
+    """Campo de data: digita em qualquer formato e/ou escolhe no calendario.
+
+    Aceita 01/01/2021, 01-01-2021, 01012021, 01.01.2021, 2021-01-01 e
+    "hoje"/"ontem". Ao confirmar (Enter, Tab ou sair do campo) o texto e
+    normalizado para dd/mm/aaaa; se nao der para entender, fica marcado em
+    vermelho e nao sobrescreve o valor antigo.
+    """
+
+    COR_ERRO = "#e74c3c"
+    def __init__(self, mestre, textvariable: tk.StringVar, *, width: int = 11,
+                 ao_mudar=None):
+        if tb is not None:
+            super().__init__(mestre, padding=0)
+        else:
+            super().__init__(mestre)
+        self.var = textvariable
+        self.ao_mudar = ao_mudar
+        self._valido = True
+        self._estado = "normal"
+        self.cores = cores_do_tema(mestre)
+        self._imagem = self._icone()
+
+        self.entry = tb.Entry(self, textvariable=self.var, width=width) if tb \
+            else tk.Entry(self, textvariable=self.var, width=width)
+        self.entry.pack(side="left", fill="both", expand=True)
+        self.botao = tk.Label(
+            self, text="" if self._imagem else "▦",
+            image=self._imagem or "",
+            bg=self.cores["light"], fg=self.cores["destaque"],
+            font=("Segoe UI Symbol", 9), padx=6, cursor="hand2",
+        )
+        self.botao.pack(side="left", fill="y")
+        self.botao.bind("<Button-1>", lambda _e: self.abrir_calendario())
+        self.botao.bind(
+            "<Enter>",
+            lambda _e: self.botao.configure(bg=self.cores["hover"]),
+        )
+        self.botao.bind(
+            "<Leave>",
+            lambda _e: self.botao.configure(bg=self.cores["light"]),
+        )
+
+        self.entry.bind("<Return>", self._confirmar_evento)
+        self.entry.bind("<FocusOut>", self._confirmar_evento)
+        self.entry.bind("<Down>", lambda _e: self.abrir_calendario())
+        self.var.trace_add("write", self._digitando)
+
+    # ---- estado visual ---------------------------------------------------
+    def _pintar(self, erro: bool) -> None:
+        self._valido = not erro
+        try:
+            if tb is not None:
+                self.entry.configure(bootstyle="danger" if erro else "default")
+            else:
+                self.entry.configure(
+                    highlightthickness=1 if erro else 0,
+                    highlightbackground=self.cores["erro"],
+                    highlightcolor=self.cores["erro"],
+                )
+        except Exception:
+            pass
+
+    def _digitando(self, *_args) -> None:
+        # Digitou de novo: tira a marca de erro ate confirmar.
+        if not self._valido:
+            self._pintar(False)
+
+    # ---- leitura ---------------------------------------------------------
+    def _icone(self):
+        """Icone de calendario do ttkbootstrap (None = usa o glifo)."""
+        try:
+            if tb is None:
+                return None
+            return tb.Icon("calendar3", size=14, color="primary")
+        except Exception:
+            return None
+
+    def valor(self) -> Optional[date]:
+        return bx.normalizar_data(self.var.get())
+
+    def esta_valido(self) -> bool:
+        return self.valor() is not None
+
+    def definir(self, dia: Optional[date]) -> None:
+        self.var.set(bx.fmt_date(dia) if dia else "")
+        self._pintar(False)
+        if self.ao_mudar is not None:
+            self.ao_mudar()
+
+    # ---- eventos ---------------------------------------------------------
+    def _confirmar_evento(self, _evento=None) -> None:
+        self.confirmar()
+
+    def confirmar(self) -> bool:
+        """Normaliza o texto para dd/mm/aaaa. False quando nao e data."""
+        texto = self.var.get().strip()
+        if not texto:
+            self._pintar(False)
+            return True
+        dia = bx.normalizar_data(texto)
+        if dia is None:
+            self._pintar(True)
+            return False
+        self.var.set(bx.fmt_date(dia))
+        self._pintar(False)
+        if self.ao_mudar is not None:
+            self.ao_mudar()
+        return True
+
+    def abrir_calendario(self) -> None:
+        if self._estado == "disabled":
+            return
+        inicial = self.valor() or date.today()
+        CalendarioPopup(
+            self.entry, inicial, ao_escolher=self._escolhido,
+            cores=cores_do_tema(self),
+        )
+
+    # ---- state (o painel trava/libera campos durante a execucao) ---------
+    def cget(self, chave):  # noqa: D102 - mesma interface de um tk.Widget
+        if str(chave).lower() == "state":
+            return self._estado
+        return super().cget(chave)
+
+    def configure(self, **kwargs):
+        estado = None
+        for chave in list(kwargs):
+            if chave.lower() == "state":
+                estado = kwargs.pop(chave)
+        resultado = super().configure(**kwargs) if kwargs else None
+        if estado is not None:
+            self._estado = str(estado)
+            try:
+                self.entry.configure(state=estado)
+            except Exception:
+                pass
+            travado = str(estado) == "disabled"
+            try:
+                self.botao.configure(
+                    cursor="arrow" if travado else "hand2",
+                    bg=self.cores["active"] if travado else self.cores["light"],
+                    fg=self.cores["fraco"] if travado else self.cores["destaque"],
+                )
+            except Exception:
+                pass
+        return resultado
+
+    config = configure
+
+    def _escolhido(self, dia: date) -> None:
+        self.definir(dia)
 
 
 class Tooltip:
@@ -285,11 +847,18 @@ class Painel:
         self.log_detalhado_var = tk.BooleanVar(
             value=bool(getattr(self.cfg, "log_detalhado", False))
         )
-        self.de_var = tk.StringVar(value=self.cfg.periodo_inicio)
-        self.ate_var = tk.StringVar(value=self.cfg.periodo_fim)
+        # Mostra sempre dd/mm/aaaa, mesmo que o config tenha 01012021 ou
+        # 30-06-2021 (formatos aceitos na entrada sao normalizados na tela).
+        self.de_var = tk.StringVar(
+            value=bx._fmt_se_possivel(self.cfg.periodo_inicio)
+        )
+        self.ate_var = tk.StringVar(
+            value=bx._fmt_se_possivel(self.cfg.periodo_fim)
+        )
         self.teste_var = tk.StringVar(value=datetime.now().strftime("%d/%m/%Y"))
         self.novo_var = tk.BooleanVar(value=False)
         self.foco_var = tk.BooleanVar(value=True)
+        self.data_dica_var = tk.StringVar(value="")
         self.modo_trabalho_var = tk.BooleanVar(
             value=bool(getattr(self.cfg, "modo_trabalho", False))
         )
@@ -329,6 +898,7 @@ class Painel:
         self._preparar_layout()
         self._set_executando(False)
         self._atualizar_dica()
+        self._dica_data()
         self._atualizar_pasta_resumo()
         self._alternar_modo_trabalho(salvar=False)
         self._adotar_pasta_da_instancia()
@@ -533,13 +1103,13 @@ class Painel:
         novo_lf = tb.Labelframe(pai, text=" Novo Período ", padding=(10, 6))
         novo_lf.grid(row=2, column=0, sticky="ew")
         novo_lf.columnconfigure(3, weight=1)
-
         tb.Label(novo_lf, text="De").grid(row=0, column=0, sticky="w")
-        e_de = tb.Entry(novo_lf, textvariable=self.de_var, width=11)
+        e_de = CampoData(novo_lf, self.de_var, width=11, ao_mudar=self._dica_data)
         e_de.grid(row=0, column=1, sticky="w", padx=(4, 10))
 
         tb.Label(novo_lf, text="Até").grid(row=0, column=2, sticky="w")
-        e_ate = tb.Entry(novo_lf, textvariable=self.ate_var, width=11)
+        e_ate = CampoData(novo_lf, self.ate_var, width=11,
+                          ao_mudar=self._dica_data)
         e_ate.grid(row=0, column=3, sticky="w", padx=(4, 10))
 
         chk_novo = tb.Checkbutton(
@@ -556,11 +1126,17 @@ class Painel:
 
         tb.Label(
             novo_lf,
-            text=("Para outra instância: mude a Instância no topo da janela e "
-                  "marque “Novo trabalho”. Sem essa marca o período continua o JSON."),
+            text=("Datas: digite 01/01/2021, 01-01-2021 ou 01012021 — ou clique "
+                  "no ▦ para abrir o calendário.  ·  Para outra instância: mude "
+                  "a Instância no topo da janela e marque “Novo trabalho”."),
             style="Dica.TLabel", bootstyle="secondary", wraplength=760,
             justify="left",
         ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(4, 0))
+
+        tb.Label(
+            novo_lf, textvariable=self.data_dica_var, style="Dica.TLabel",
+            bootstyle="info", justify="left",
+        ).grid(row=3, column=0, columnspan=4, sticky="w", pady=(2, 0))
 
         # --- Trabalho existente ---
         trab = tb.Labelframe(pai, text=" Trabalho Existente ", padding=(10, 6))
@@ -731,8 +1307,9 @@ class Painel:
             "Encerra o processo. O save em andamento no ERP pode continuar; "
             "o staging e o trabalho retomam na próxima rodada.",
         )
-        self._tip(e_de, "Data inicial do trabalho (dd/mm/aaaa).")
-        self._tip(e_ate, "Data final do trabalho (dd/mm/aaaa).")
+        self._tip(e_de, "Data inicial. Digite 01/01/2021, 01-01-2021, "
+                        "01012021 ou clique no ▦ para o calendário.")
+        self._tip(e_ate, "Data final. Aceita os mesmos formatos da data inicial.")
         self._tip(
             chk_novo,
             "Cria um JSON novo para o período, mesmo que já exista um. "
@@ -865,7 +1442,7 @@ class Painel:
         teste = tb.Frame(fer)
         teste.grid(row=0, column=0, columnspan=3, sticky="ew")
         tb.Label(teste, text="Testar automação:").pack(side="left")
-        e_teste = tb.Entry(teste, textvariable=self.teste_var, width=11)
+        e_teste = CampoData(teste, self.teste_var, width=11)
         e_teste.pack(side="left", padx=4)
         self.btn_teste = tb.Button(
             teste, text="Testar automação", command=self._testar,
@@ -992,7 +1569,7 @@ class Painel:
         self._tip(b_abrir_pasta, "Abre a pasta final dos XMLs no Explorer.")
         self._tip(b_abrir_logs, "Abre a pasta de logs (automação e painel).")
         self._tip(b_diag, "Gera um ZIP com logs, estado, trabalho e log do ERP.")
-        self._tip(e_teste, "Dia do teste (dd/mm/aaaa).")
+        self._tip(e_teste, "Dia do teste (aceita 01/01/2021, 01-01-2021 ou 01012021).")
         self._tip(
             self.btn_teste,
             "Abre o ERP, pesquisa e marca o dia, mas NÃO salva XML nem altera "
@@ -1252,6 +1829,29 @@ class Painel:
         else:
             self._atualizar_pasta_resumo()
         self.status_var.set(f"Instância: {base}")
+
+    def _dica_data(self) -> None:
+        """Mostra no rodape do periodo as datas ja interpretadas."""
+        try:
+            ini = bx.normalizar_data(self.de_var.get())
+            fim = bx.normalizar_data(self.ate_var.get())
+        except Exception:
+            return
+        if ini is None and fim is None:
+            self.data_dica_var.set("")
+            return
+        partes = []
+        if ini is not None:
+            partes.append(f"De {bx.fmt_date(ini)}")
+        if fim is not None:
+            partes.append(f"Até {bx.fmt_date(fim)}")
+        if ini is not None and fim is not None:
+            dias = (fim - ini).days + 1
+            if dias > 0:
+                partes.append(f"{dias} dia(s)")
+            else:
+                partes.append("período invertido")
+        self.data_dica_var.set("  ·  ".join(partes))
 
     def _salvar_cfg(self) -> bool:
         try:
@@ -2240,13 +2840,41 @@ class Painel:
         )
 
     def _periodo(self) -> None:
-        de, ate = self.de_var.get().strip(), self.ate_var.get().strip()
-        for nome, valor in (("Data inicial", de), ("Data final", ate)):
-            try:
-                datetime.strptime(valor, "%d/%m/%Y")
-            except ValueError:
-                messagebox.showerror("Período", f"{nome} inválida. Use dd/mm/aaaa.")
+        de_txt = self.de_var.get().strip()
+        ate_txt = self.ate_var.get().strip()
+        # Aceita 01/01/2021, 01-01-2021, 01012021, 01.01.2021 e "hoje".
+        ini = bx.normalizar_data(de_txt)
+        fim = bx.normalizar_data(ate_txt)
+        for nome, texto, valor in (
+            ("Data inicial", de_txt, ini), ("Data final", ate_txt, fim)
+        ):
+            if not texto:
+                messagebox.showerror("Período", f"Informe a {nome.lower()}.")
                 return
+            if valor is None:
+                messagebox.showerror(
+                    "Período",
+                    f"{nome} inválida: {texto}\n\n"
+                    "Use 01/01/2021, 01-01-2021, 01012021 ou clique no "
+                    "calendário.",
+                )
+                return
+        # 31/06 na data final vira 30/06 (mesmo ajuste do CLI).
+        try:
+            fim = bx.parse_date_arg_fim(bx.fmt_date(fim))
+        except Exception:
+            pass
+        if fim < ini:
+            messagebox.showerror(
+                "Período",
+                f"A data final ({bx.fmt_date(fim)}) é anterior à inicial "
+                f"({bx.fmt_date(ini)}).",
+            )
+            return
+        de, ate = bx.fmt_date(ini), bx.fmt_date(fim)
+        # Deixa os campos no formato padrao depois de aceitar.
+        self.de_var.set(de)
+        self.ate_var.set(ate)
         lote = max(0, int(self.lote_var.get()))
         novo = self.novo_var.get()
         detalhes = (
@@ -2273,12 +2901,17 @@ class Painel:
         self._rodar(args, f"período {de} a {ate} ({lote or 'todos'})")
 
     def _testar(self) -> None:
-        data = self.teste_var.get().strip()
-        try:
-            datetime.strptime(data, "%d/%m/%Y")
-        except ValueError:
-            messagebox.showerror("Teste", "Data inválida. Use dd/mm/aaaa.")
+        texto = self.teste_var.get().strip()
+        dia = bx.normalizar_data(texto)
+        if dia is None:
+            messagebox.showerror(
+                "Teste",
+                f"Data inválida: {texto}\n\n"
+                "Use 01/01/2021, 01-01-2021, 01012021 ou clique no calendário.",
+            )
             return
+        data = bx.fmt_date(dia)
+        self.teste_var.set(data)
         detalhes = (
             f"Teste do dia {data}:\n"
             "O script abre o ERP, pesquisa e marca o dia, e depois desmarca.\n"
