@@ -1031,8 +1031,25 @@ def documentos_usuario() -> Path:
 
 
 def pasta_xml_padrao() -> Path:
-    """Acervo padrao: Documentos\\REDE NOVO POSTO do usuario atual."""
+    """Acervo legado: Documentos\\REDE NOVO POSTO do usuario atual."""
     return documentos_usuario() / PASTA_XML_NOME
+
+
+def nome_pasta_instancia(instancia: str) -> str:
+    """Nome de pasta seguro para a instancia (o nome que aparece no ERP).
+
+    A pasta do acervo segue o nome da instancia: 'postocasarao' vira
+    'Documentos\\postocasarao'. So troca o que o Windows nao aceita em nome de
+    pasta; o resto fica como o operador digitou.
+    """
+    texto = " ".join(str(instancia or "").split())
+    texto = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", texto).strip(" .")
+    return texto or PASTA_XML_NOME
+
+
+def pasta_instancia(instancia: str) -> Path:
+    """Acervo sugerido de uma instancia: Documentos\\<nome da instancia>."""
+    return documentos_usuario() / nome_pasta_instancia(instancia)
 
 
 def corrigir_usuario_caminho(caminho: Path) -> Path:
@@ -1207,13 +1224,17 @@ class Config:
 
     def save(self) -> None:
         # Se a pasta for a padrao do usuario, grava "~" para o config.json
-        # continuar valido em outra maquina/usuario.
+        # continuar valido em outra maquina/usuario. Vale para a pasta da
+        # instancia (Documentos\<instancia>) e para a pasta antiga fixa.
         pasta_txt = str(self.pasta_xml)
-        try:
-            if Path(self.pasta_xml).resolve() == Path(pasta_xml_padrao()).resolve():
-                pasta_txt = "~/Documents/" + PASTA_XML_NOME
-        except OSError:
-            pass
+        padroes = [pasta_xml_padrao(), pasta_instancia(self.base)]
+        for padrao in padroes:
+            try:
+                if Path(self.pasta_xml).resolve() == Path(padrao).resolve():
+                    pasta_txt = "~/Documents/" + padrao.name
+                    break
+            except OSError:
+                continue
         data = {
             "base": self.base,
             "pasta_xml": pasta_txt,
@@ -8030,6 +8051,12 @@ def pasta_do_trabalho(trabalho: Optional["Trabalho"], cfg: "Config") -> Path:
             candidatos.append(expandir_caminho(bruto))
     try:
         candidatos.append(Path(cfg.pasta_xml))
+    except Exception:
+        pass
+    # Acervo sugerido da instancia (Documentos\<instancia>), caso o config
+    # ainda aponte para a pasta antiga fixa.
+    try:
+        candidatos.append(pasta_instancia(cfg.base))
     except Exception:
         pass
     candidatos.append(pasta_xml_padrao())

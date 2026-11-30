@@ -78,14 +78,16 @@ DESCRICAO = (
     "O que faz: baixa os XMLs do ERP dia a dia (ou em blocos de 7, 15 ou um mês), "
     "em abas paralelas. Cada dia é conferido por manifesto e só entra no acervo "
     "quando completo; se falhar, o staging fica e a próxima rodada retoma. "
-    "Trabalho = um JSON por base e período."
+    "Trabalho = um JSON por instância e período."
 )
 
 AJUDA = (
     DESCRICAO + "\n\n"
     "Configuração:\n"
-    "• Base: empresa/banco que aparece no título do ERP. Para outra base, "
-    "mude aqui e crie um novo trabalho.\n"
+    "• Instância (no topo da janela): empresa/banco que aparece no título do "
+    "ERP. O nome da pasta de download acompanha a instância "
+    "(Documentos\\<instância>) enquanto você não escolher outra pasta. Para "
+    "outra instância, mude aqui e crie um novo trabalho.\n"
     "• Abas: quantas abas do Processamento salvam juntas (5 é o ponto doce).\n"
     "• Lote: dias por rodada; 0 = todos os pendentes.\n"
     "• Baixar em: Dia a dia pesquisa e salva um dia por vez no ERP. "
@@ -153,7 +155,7 @@ AJUDA = (
     "tentar de novo quantas vezes quiser.\n\n"
     "Se a rotina não funcionar:\n"
     "• veja o log e o erro do teste;\n"
-    "• confira Base, ERP aberto/logado e Execute como administrador;\n"
+    "• confira Instância, ERP aberto/logado e Execute como administrador;\n"
     "• ajuste situação/índice, espera e timeouts no config.json (Avançado);\n"
     "• os IDs dos controles do ERP (dateEditInicial, btnPesquisar etc.) não "
     "são parâmetros: se o ERP mudar a tela, o código precisa ser ajustado.\n\n"
@@ -267,6 +269,12 @@ class Painel:
 
         self.base_var = tk.StringVar(value=self.cfg.base)
         self.pasta_var = tk.StringVar(value=str(self.cfg.pasta_xml))
+        # Texto curto do cabecalho ("pasta do download: ...").
+        self.pasta_resumo_var = tk.StringVar()
+        # True enquanto o operador nao escolheu outra pasta na mao: nesse caso
+        # a pasta acompanha o nome da instancia (Documentos\<instancia>).
+        self._pasta_auto = self._pasta_parece_automatica(self._base_atual())
+        self._instancia_ultima = self._base_atual()
         self.abas_var = tk.IntVar(value=max(1, min(8, int(self.cfg.abas or 5))))
         # lote 0 = todos: nao pode cair no "or 5", senao 0 vira 5 na tela.
         self.lote_var = tk.IntVar(value=max(0, int(self.cfg.limite_periodo or 0)))
@@ -321,7 +329,9 @@ class Painel:
         self._preparar_layout()
         self._set_executando(False)
         self._atualizar_dica()
+        self._atualizar_pasta_resumo()
         self._alternar_modo_trabalho(salvar=False)
+        self._adotar_pasta_da_instancia()
         self._refresh_trabalhos()
         # O badge acompanha o status_var (mesma fonte de verdade de antes).
         self.status_var.trace_add("write", self._status_badge_atualizado)
@@ -388,7 +398,7 @@ class Painel:
         self._area_log(raiz)
 
     def _cabecalho(self, raiz) -> None:
-        """Cabecalho compacto: titulo, subtitulo e badge de status."""
+        """Cabecalho: titulo, Instancia (sempre visivel) e badge de status."""
         cab = tb.Frame(raiz, padding=(16, 10, 16, 6))
         cab.grid(row=0, column=0, sticky="ew")
         cab.columnconfigure(1, weight=1)
@@ -404,21 +414,58 @@ class Painel:
             style="Sub.TLabel", bootstyle="secondary",
         ).grid(row=1, column=0, sticky="w")
 
+        # Instancia no topo: fica visivel em qualquer aba (antes so existia em
+        # Configuracoes). O nome da pasta do acervo acompanha a instancia.
+        inst = tb.Frame(cab)
+        inst.grid(row=0, column=1, sticky="w", padx=(24, 12))
+        inst.columnconfigure(1, weight=1)
+        self.lbl_instancia = tb.Label(
+            inst, text="Instância", style="Secao.TLabel",
+        )
+        self.lbl_instancia.grid(row=0, column=0, sticky="w", padx=(0, 8))
+        self.e_inst = tb.Entry(
+            inst, textvariable=self.base_var, width=26,
+            font=("Segoe UI", 10, "bold"),
+        )
+        self.e_inst.grid(row=0, column=1, sticky="w")
+        self.lbl_pasta_inst = tb.Label(
+            cab, textvariable=self.pasta_resumo_var, style="Dica.TLabel",
+            bootstyle="secondary", anchor="w", justify="left",
+        )
+        self.lbl_pasta_inst.grid(row=2, column=0, columnspan=4, sticky="w",
+                                 pady=(2, 0))
+        self.e_inst.bind("<Return>", self._instancia_editada)
+        self.e_inst.bind("<FocusOut>", self._instancia_editada)
+        # Durante a execucao a instancia fica visivel, mas travada (o processo
+        # em andamento ja recebeu esse valor).
+        self._travar(self.e_inst)
+
         self.status_badge = tb.Label(
             cab, textvariable=self.status_curto_var,
             bootstyle="inverse-info", padding=(10, 4), anchor="center",
             font=("Segoe UI", 9, "bold"),
         )
-        self.status_badge.grid(row=0, column=2, sticky="e")
+        self.status_badge.grid(row=0, column=3, sticky="e")
 
         # Ajuda no cabecalho (texto longo saiu do topo da janela).
         self.b_ajuda = tb.Button(
             cab, text="Ajuda", command=self._ajuda, bootstyle="info-link",
             padding=(10, 2),
         )
-        self.b_ajuda.grid(row=0, column=1, sticky="e", padx=(0, 12))
+        self.b_ajuda.grid(row=0, column=2, sticky="e", padx=(0, 12))
         self._ocultar(self.b_ajuda)
 
+        self._tip(
+            self.e_inst,
+            "Instância = nome da empresa/banco que aparece no título do ERP "
+            "e que vira o nome do JSON do trabalho. Ao trocar aqui, a pasta "
+            "de download acompanha o nome (se você não tiver escolhido outra).",
+        )
+        self._tip(
+            self.lbl_pasta_inst,
+            "Pasta onde os XMLs são gravados. Para usar outro disco, mude "
+            "em Configurações e Ferramentas → Pasta XML.",
+        )
         self._tip(
             self.status_badge,
             "Resumo do último estado do painel. O histórico completo fica no log.",
@@ -509,8 +556,8 @@ class Painel:
 
         tb.Label(
             novo_lf,
-            text=("Para outra base: mude a Base em Configurações e marque "
-                  "“Novo trabalho”. Sem essa marca o período continua o JSON."),
+            text=("Para outra instância: mude a Instância no topo da janela e "
+                  "marque “Novo trabalho”. Sem essa marca o período continua o JSON."),
             style="Dica.TLabel", bootstyle="secondary", wraplength=760,
             justify="left",
         ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(4, 0))
@@ -638,7 +685,7 @@ class Painel:
                       self.btn_reconferir):
             self._ocultar(botao)
 
-        self._tip(self.combo, "Trabalho = um JSON por base + período. "
+        self._tip(self.combo, "Trabalho = um JSON por instância + período. "
                               "Escolha qual continuar.")
         self._tip(b_exportar, "Gera o CSV mensal do trabalho escolhido, sem abrir o ERP.")
         self._tip(
@@ -689,12 +736,12 @@ class Painel:
         self._tip(
             chk_novo,
             "Cria um JSON novo para o período, mesmo que já exista um. "
-            "Com uma Base diferente, o nome do JSON também muda.",
+            "Com uma instância diferente, o nome do JSON também muda.",
         )
         self._tip(
             self.btn_periodo,
             "Cria um trabalho novo para o período ou continua o existente. "
-            "Para outra base, mude a Base em Configurações.",
+            "Para outra instância, mude a Instância no topo da janela.",
         )
 
     # ---- aba 2: configuracoes e ferramentas -----------------------------
@@ -707,19 +754,18 @@ class Painel:
         cfg.grid(row=0, column=0, sticky="ew")
         cfg.columnconfigure(1, weight=1)
 
-        tb.Label(cfg, text="Base").grid(row=0, column=0, sticky="w")
-        e_base = tb.Entry(cfg, textvariable=self.base_var, width=24)
-        e_base.grid(row=0, column=1, sticky="w", padx=(4, 16))
+        # A Instancia (antiga "Base") fica no cabecalho da janela, sempre
+        # visivel. Aqui ficam so as opcoes de execucao e a pasta do acervo.
 
         abas_lf = tb.Frame(cfg)
-        abas_lf.grid(row=0, column=2, sticky="e")
+        abas_lf.grid(row=0, column=0, sticky="w")
         tb.Label(abas_lf, text="Abas").pack(side="left")
         spin_abas = tb.Spinbox(abas_lf, from_=1, to=8, width=4,
                                textvariable=self.abas_var)
         spin_abas.pack(side="left", padx=(4, 14))
 
         lote_lf = tb.Frame(cfg)
-        lote_lf.grid(row=0, column=3, sticky="e")
+        lote_lf.grid(row=0, column=1, sticky="w")
         tb.Label(lote_lf, text="Lote").pack(side="left")
         spin_lote = tb.Spinbox(lote_lf, from_=0, to=365, width=5,
                                textvariable=self.lote_var)
@@ -728,7 +774,7 @@ class Painel:
                  bootstyle="secondary").pack(side="left")
 
         bloco_lf = tb.Frame(cfg)
-        bloco_lf.grid(row=0, column=4, sticky="e", padx=(14, 0))
+        bloco_lf.grid(row=0, column=2, sticky="w", padx=(14, 0))
         tb.Label(bloco_lf, text="Baixar em").pack(side="left")
         combo_bloco = tb.Combobox(
             bloco_lf, textvariable=self.bloco_var, state="readonly", width=14,
@@ -743,6 +789,13 @@ class Painel:
                      padx=(4, 8), pady=(8, 0))
         b_pasta = tb.Button(cfg, text="Procurar", command=self._procurar_pasta)
         b_pasta.grid(row=1, column=3, sticky="ew", pady=(8, 0))
+
+        b_pasta_inst = tb.Button(
+            cfg, text="Usar pasta da instância",
+            command=self._pasta_da_instancia_click,
+        )
+        b_pasta_inst.grid(row=1, column=4, sticky="ew", padx=(8, 0),
+                          pady=(8, 0))
 
         acoes_cfg = tb.Frame(cfg)
         acoes_cfg.grid(row=2, column=0, columnspan=5, sticky="ew", pady=(8, 0))
@@ -765,14 +818,11 @@ class Painel:
                  bootstyle="secondary").grid(row=1, column=0, columnspan=3,
                                              sticky="w", pady=(6, 0))
 
-        for campo in (e_base, spin_abas, spin_lote, e_pasta, combo_bloco,
-                      chk_log):
+        for campo in (spin_abas, spin_lote, e_pasta, combo_bloco, chk_log):
             self._travar(campo)
-        for botao in (b_pasta, b_salvar, b_avancado):
+        for botao in (b_pasta, b_pasta_inst, b_salvar, b_avancado):
             self._ocultar(botao)
 
-        self._tip(e_base, "Base = nome da empresa/banco que aparece no título do ERP. "
-                          "Para outra base, mude aqui e crie um novo trabalho.")
         self._tip(spin_abas, "Quantas abas do Processamento rodam juntas. "
                              "5 foi o melhor resultado medido (~3,7x uma aba).")
         self._tip(spin_lote, "Dias por rodada. 0 = todos os dias pendentes do trabalho.")
@@ -792,11 +842,18 @@ class Painel:
         )
         self._tip(e_pasta, "Pasta final do acervo. O staging fica na pasta pai, em _tmp_baixador.")
         self._tip(b_pasta, "Escolher a pasta final dos XMLs.")
-        self._tip(b_salvar, "Grava base, abas, lote e pasta no config.json.")
+        self._tip(
+            b_pasta_inst,
+            "Volta a pasta para Documentos\\<instância>, que acompanha o nome "
+            "da instância digitado no topo da janela.",
+        )
+        self._tip(b_salvar, "Grava instância, abas, lote e pasta no config.json.")
 
         self.abas_var.trace_add("write", lambda *_: self._atualizar_dica())
         self.lote_var.trace_add("write", lambda *_: self._atualizar_dica())
         self.bloco_var.trace_add("write", lambda *_: self._atualizar_dica())
+        # Pasta editada na mao: deixa de seguir o nome da instancia.
+        self.pasta_var.trace_add("write", self._pasta_editada)
 
         # --- Ferramentas de manutencao ---
         fer = tb.Labelframe(pai, text=" Ferramentas de manutenção ",
@@ -1073,6 +1130,129 @@ class Painel:
             f"bloco: {self.bloco_var.get()}"
         )
 
+    def _base_atual(self) -> str:
+        """Nome da instancia digitado no topo (ou a do config)."""
+        try:
+            return self.base_var.get().strip()
+        except Exception:
+            return ""
+
+    def _pasta_parece_automatica(self, base: str) -> bool:
+        """True quando a pasta ainda segue o nome da instancia.
+
+        Considera automatica a pasta padrao da instancia e a pasta fixa antiga
+        (Documentos\\REDE NOVO POSTO): nesta ultima o operador nunca escolheu
+        outra pasta, entao ela pode acompanhar o novo nome da instancia.
+        """
+        texto = self.pasta_var.get().strip()
+        if not texto:
+            return True
+        try:
+            pasta = bx.expandir_caminho(texto)
+            padroes = {bx.pasta_xml_padrao(), bx.pasta_instancia(base)}
+            for padrao in padroes:
+                if pasta.resolve() == Path(padrao).resolve():
+                    return True
+        except Exception:
+            return False
+        return False
+    def _atualizar_pasta_resumo(self) -> None:
+        """Mostra no cabecalho a pasta que sera usada no download."""
+        pasta = self.pasta_var.get().strip() or "?"
+        # Caminho dentro do perfil vira "~\\..." para caber no cabecalho.
+        try:
+            perfil = Path(os.environ.get("USERPROFILE") or Path.home())
+            caminho = Path(bx.expandir_caminho(pasta))
+            if caminho.is_absolute() and caminho.parent != caminho:
+                rel = caminho.relative_to(perfil)
+                pasta = "~\\" + str(rel)
+        except Exception:
+            pass
+        segue = "  ·  segue a instância" if self._pasta_auto else ""
+        try:
+            self.pasta_resumo_var.set(f"pasta do download: {pasta}{segue}")
+        except Exception:
+            pass
+
+    def _pasta_da_instancia(self) -> None:
+        """Passa a usar Documentos\\<instancia> como pasta do acervo."""
+        pasta = bx.pasta_instancia(self._base_atual())
+        # O trace de pasta_var recalcula _pasta_auto e o resumo do cabecalho.
+        self.pasta_var.set(str(pasta))
+
+    def _pasta_da_instancia_click(self) -> None:
+        self._pasta_da_instancia()
+        self.status_var.set(f"Pasta do acervo: {self.pasta_var.get()}")
+
+    def _pasta_editada(self, *_args) -> None:
+        """Pasta mudou: decide se ela ainda acompanha o nome da instancia."""
+        self._pasta_auto = self._pasta_parece_automatica(self._base_atual())
+        self._atualizar_pasta_resumo()
+
+    def _pasta_tem_arquivos(self, pasta: Path) -> bool:
+        """True se a pasta ja tem algum arquivo (nao mexe em acervo existente)."""
+        try:
+            for _raiz, _dirs, arquivos in os.walk(pasta):
+                if arquivos:
+                    return True
+        except OSError:
+            return True
+        return False
+
+    def _adotar_pasta_da_instancia(self) -> None:
+        """Ao abrir: adota Documentos\\<instancia> se a pasta antiga estiver vazia.
+
+        A pasta fixa antiga (Documentos\\REDE NOVO POSTO) so e trocada quando
+        nao tem nenhum arquivo. Com XMLs dentro, ela fica como esta: o acervo
+        existente nao e movido nem renomeado (o operador pode usar o botao
+        "Usar pasta da instância" quando quiser separar).
+        """
+        base = self._base_atual()
+        if not base or not self._pasta_auto:
+            return
+        if bx.nome_pasta_instancia(base) == bx.PASTA_XML_NOME:
+            return
+        try:
+            atual = bx.expandir_caminho(self.pasta_var.get().strip())
+            mesma_legada = atual.resolve() == Path(bx.pasta_xml_padrao()).resolve()
+        except Exception:
+            return
+        if not mesma_legada:
+            return
+        if self._pasta_tem_arquivos(atual):
+            self.status_var.set(
+                f"A instância é {base}, mas o acervo ainda está em {atual.name}. "
+                "Use “Usar pasta da instância” em Configurações para separar."
+            )
+            return
+        self._pasta_da_instancia()
+        try:
+            cfg = bx.Config.load()
+            cfg.base = base
+            cfg.pasta_xml = bx.expandir_caminho(self.pasta_var.get())
+            cfg.save()
+        except Exception:
+            pass
+
+    def _instancia_editada(self, _evento=None) -> None:
+        """Aplica o nome novo da instancia: pasta (se automatica) e avisos.
+
+        A pasta so muda enquanto o operador nao tiver escolhido outra. A troca
+        de nome NAO move nem renomeia pasta antiga: o acervo que ja existe fica
+        onde esta (o log avisa para o operador conferir).
+        """
+        base = self._base_atual()
+        if base == getattr(self, "_instancia_ultima", None):
+            return
+        self._instancia_ultima = base
+        if not base:
+            return
+        if self._pasta_auto:
+            self._pasta_da_instancia()
+        else:
+            self._atualizar_pasta_resumo()
+        self.status_var.set(f"Instância: {base}")
+
     def _salvar_cfg(self) -> bool:
         try:
             abas = int(self.abas_var.get())
@@ -1105,6 +1285,8 @@ class Painel:
 
         cfg = bx.Config.load()
         cfg.base = self.base_var.get().strip() or "redenovoposto"
+        # Mantem o campo e o cfg coerentes com o que vai para o config.json.
+        self.base_var.set(cfg.base)
         cfg.pasta_xml = pasta_path
         cfg.abas = abas
         cfg.limite_periodo = lote
@@ -1245,7 +1427,7 @@ class Painel:
         total = sum(c.values())
         self.info.configure(
             text=(
-                f"Base: {base}  ·  {bx.fmt_date(t.inicio())} a "
+                f"Instância: {base}  ·  {bx.fmt_date(t.inicio())} a "
                 f"{bx.fmt_date(t.fim())}  ·  {t.json_path.name}"
             )
         )
@@ -1783,7 +1965,7 @@ class Painel:
         msg = (
             f"{DESCRICAO}\n\n"
             f"{detalhes}\n\n"
-            f"Base: {self.base_var.get().strip() or '?'}\n"
+            f"Instância: {self.base_var.get().strip() or '?'}\n"
             f"Abas: {abas} | Lote: {lote or 'todos'}\n"
             f"Baixar em: {self.bloco_var.get()}\n"
             f"Log detalhado: {'sim' if self.log_detalhado_var.get() else 'não'}\n"
@@ -1793,7 +1975,7 @@ class Painel:
             minutos = max(1, int(self.aviso_var.get() or 1))
             msg += (
                 "Modo trabalho LIGADO:\n"
-                "• deixe o ERP aberto e logado na base acima;\n"
+                "• deixe o ERP aberto e logado na instância acima;\n"
                 f"• antes de usar o mouse/teclado aparece um aviso de {minutos} "
                 "min, com Prorrogar;\n"
                 "• enquanto o ERP só está salvando, o computador é seu;\n"
@@ -1804,7 +1986,7 @@ class Painel:
         else:
             msg += (
                 "Antes de continuar:\n"
-                "• deixe o ERP aberto e logado na base acima;\n"
+                "• deixe o ERP aberto e logado na instância acima;\n"
                 "• não use o mouse/teclado durante a execução;\n"
                 "• o painel fica em foco enquanto o ERP salva; o ERP volta ao foco "
                 "quando precisa clicar;\n"
@@ -1821,7 +2003,8 @@ class Painel:
         base_trab = str(t.data.get("base") or "")
         if base_trab and base_trab != self.base_var.get().strip():
             self.base_var.set(base_trab)
-            self.status_var.set(f"Usando a base do trabalho: {base_trab}")
+            self._instancia_ultima = base_trab
+            self.status_var.set(f"Usando a instância do trabalho: {base_trab}")
         lote = max(0, int(self.lote_var.get()))
         pend = t.pendentes()
         prox = bx.fmt_date(pend[0]) if pend else "-"
@@ -1860,7 +2043,8 @@ class Painel:
         base_trab = str(t.data.get("base") or "")
         if base_trab and base_trab != self.base_var.get().strip():
             self.base_var.set(base_trab)
-            self.status_var.set(f"Usando a base do trabalho: {base_trab}")
+            self._instancia_ultima = base_trab
+            self.status_var.set(f"Usando a instância do trabalho: {base_trab}")
         falhas = t.falhas()
         if not falhas:
             messagebox.showinfo(
@@ -1914,7 +2098,8 @@ class Painel:
         base_trab = str(t.data.get("base") or "")
         if base_trab and base_trab != self.base_var.get().strip():
             self.base_var.set(base_trab)
-            self.status_var.set(f"Usando a base do trabalho: {base_trab}")
+            self._instancia_ultima = base_trab
+            self.status_var.set(f"Usando a instância do trabalho: {base_trab}")
         self._reconf_verificando = True
         self.status_var.set(
             "Procurando dias para reconferir (lendo o acervo)..."
@@ -2065,7 +2250,7 @@ class Painel:
         lote = max(0, int(self.lote_var.get()))
         novo = self.novo_var.get()
         detalhes = (
-            f"Base: {self.base_var.get().strip() or '?'}\n"
+            f"Instância: {self.base_var.get().strip() or '?'}\n"
             f"Período: {de} a {ate}\n"
         )
         if novo:
@@ -2075,7 +2260,7 @@ class Painel:
             )
         else:
             detalhes += (
-                "Se já existir um trabalho dessa base/período, ele será "
+                "Se já existir um trabalho dessa instância/período, ele será "
                 "CONTINUADO.\n"
             )
         if not self._confirmar_inicio("Criar/continuar período", detalhes):

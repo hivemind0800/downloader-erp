@@ -104,12 +104,19 @@ Duplo clique em **`painel.bat`** (pede UAC). A janela usa **ttkbootstrap** com o
 `flatly` (para o escuro, troque `TEMA = "flatly"` por `TEMA = "darkly"` no topo do `painel.py`)
 e é dividida em duas abas:
 
+**Topo (sempre visível)**: o campo **Instância** — a empresa/banco que aparece no título do ERP
+(a antiga **Base**) — fica no cabeçalho, fora das abas, para conferir/trocar sem abrir
+Configurações. Abaixo dele aparece a **pasta do download** em uso. Ao trocar a instância, a pasta
+acompanha o nome (`Documentos\<instância>`, ex.: `Documentos\postocasarao`) **enquanto você não
+tiver escolhido outra pasta** em Configurações; depois disso, a pasta escolhida é respeitada. A
+troca de nome não move nem renomeia nenhuma pasta: o acervo que já existe continua onde está.
+
 **Aba Execução**
 
 - **Novo Período**: de/até, **Novo trabalho (novo JSON)** e o botão em destaque
   **Criar / Continuar Período**.
 - **Trabalho Existente**: escolha o JSON, **Atualizar**, **Exportar Mensais** e uma linha com a
-  Base e o período do trabalho.
+  Instância e o período do trabalho.
 - **Progresso**: barra com a porcentagem concluída e badges Total, OK, Pendentes, Falhas,
   Abortados e Sem Registros — todos alimentados pela mesma contagem de `Trabalho.contagem()`.
 - **Ações**: **Continuar Trabalho**, **Retentar Falhas**, **Reconferir Dias**,
@@ -122,9 +129,10 @@ e é dividida em duas abas:
 
 **Aba Configurações e Ferramentas**
 
-- **Configuração**: base, abas, lote, **Baixar em** (dia a dia / 7 / 15 / mês),
-  **Gerar log detalhado** e pasta XML; **Procurar**; **Salvar Configuração** e a
-  estimativa de tempo.
+- **Configuração**: abas, lote, **Baixar em** (dia a dia / 7 / 15 / mês),
+  **Gerar log detalhado** e pasta XML (com **Procurar** e **Usar pasta da instância**, que volta
+  para `Documentos\<instância>`); **Salvar Configuração** e a estimativa de tempo. A **Instância**
+  agora fica no topo da janela, sempre visível.
 - **Ferramentas de manutenção**: **Testar automação** (não salva XML; só marca e desmarca),
   **Validar trabalho**, **Conferir no ERP**, **Contar acervo**, **Diagnóstico**,
   **Abrir pasta XML**, **Abrir logs**, **Avançado (config.json)** e **Ajuda** (o texto completo
@@ -156,18 +164,18 @@ A planilha foi **desativada** no painel: o trabalho JSON é a fonte de verdade. 
 campo de planilha nem “Refazer planilha”.
 
 Antes de **Continuar** ou **Criar/continuar período**, o painel mostra um resumo do que vai
-fazer (base, período, pendentes, abas, lote) e os avisos: ERP aberto/logado, não mexer no
+fazer (instância, período, pendentes, abas, lote) e os avisos: ERP aberto/logado, não mexer no
 mouse/teclado, staging/retomada. O botão **Validar trabalho** valida somente o JSON escolhido
 antes; a continuação também valida os dias já OK se a caixa **Validar antes de continuar**
 estiver marcada. Se a validação bloquear, o painel pergunta se quer continuar **sem validar**
 naquela rodada. Cada campo e botão tem uma dica ao passar o mouse; o botão **Ajuda** mostra o
 guia completo, inclusive os parâmetros de diagnóstico e validação.
 
-**Novo trabalho / outra base:** trabalho é um JSON por **base + período**. Para começar do
-zero em outra base, mude a **Base**, ajuste o período e marque **Novo trabalho (novo JSON)**.
-Sem essa marca, o script **continua** o trabalho existente do mesmo período/base. Para
-continuar um trabalho de outra base, basta escolhê-lo na lista: o painel troca a Base para a
-do trabalho.
+**Novo trabalho / outra instância:** trabalho é um JSON por **instância + período**. Para começar
+do zero em outra instância, mude a **Instância** no topo, ajuste o período e marque
+**Novo trabalho (novo JSON)**. Sem essa marca, o script **continua** o trabalho existente do
+mesmo período/instância. Para continuar um trabalho de outra instância, basta escolhê-lo na
+lista: o painel troca a Instância para a do trabalho.
 
 O processamento roda em um subprocesso elevado e o log aparece na janela. O painel já
 abre com **5 abas e lote 0 (todos os pendentes)**. Se fechar durante a execução, ele pergunta
@@ -828,14 +836,15 @@ o resultado aparece no log (`Registros marcados: N`).
 
 Se a rotina não funcionar:
 
-- **Base/empresa**: ajuste no painel (ou `--base NOME`), com o ERP dessa base aberto e logado.
+- **Instância/empresa**: ajuste no topo do painel (ou `--base NOME`), com o ERP dessa instância
+  aberto e logado. A pasta de download acompanha o nome enquanto você não escolher outra.
 - **Administrador**: abra pelo `painel.bat`/`executar.bat` e aceite o UAC.
 - **Situação**: ajuste `situacao` e `situacao_indice` no `config.json` (botão **Avançado**) ou use
   `--situacao NOME --situacao-indice N`.
 - **Tempos**: `espera_pesquisa`, `timeout_pesquisa`, `timeout_sem_progresso`,
   `timeout_sem_progresso_erp`,
   `timeout_salvamento` e `tentativas_salvamento` no `config.json`.
-- **Pastas**: Base e Pasta XML no painel (`--pasta`).
+- **Pastas**: Instância (no topo da janela) e Pasta XML no painel (`--pasta`).
 - **IDs dos controles do ERP** (`dateEditInicial`, `btnPesquisar`, `lookUpEditSituacao` etc.)
   **não são parâmetros**: se o ERP mudar a tela, o código precisa ser ajustado. O log do teste
   mostra em qual controle falhou.
@@ -992,9 +1001,11 @@ ajusto o tratamento (fechar, repetir, abortar o dia ou parar tudo).
 ```
 
 - **pasta_xml**: pasta raiz dos XMLs. O ERP cria as subpastas `EMPRESA\ANO\MÊS\MODELO\`.
-  Por padrão fica **`Documentos\REDE NOVO POSTO` do usuário que está rodando** — não é mais um
-  caminho fixo de uma máquina. No `config.json` pode usar `~/Documents/REDE NOVO POSTO` ou
-  `%USERPROFILE%\Documents\...`; o programa expande `~` e variáveis de ambiente. Assim o
+  Por padrão fica **`Documentos\<instância>` do usuário que está rodando** (ex.:
+  `Documentos\postocasarao`) — não é mais um caminho fixo de uma máquina. Quando a pasta é a
+  padrão do usuário, o `config.json` grava `~/Documents/<instância>` (a pasta antiga
+  `~/Documents/REDE NOVO POSTO` continua sendo aceita e gravada do mesmo jeito); o programa
+  expande `~` e variáveis de ambiente. Assim o
   `config.json` e os trabalhos podem ser copiados para outro micro/usuário: se o caminho gravado
   apontar para outro perfil (`C:\Users\Outro\...`) e não existir nesta máquina, ele é traduzido
   para o perfil atual mantendo as subpastas.
