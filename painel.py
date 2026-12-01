@@ -67,6 +67,11 @@ TEMA = "flatly"          # claro (padrao)
 TEMA_ESCURO = TEMA in ("darkly", "superhero", "cyborg", "vapor", "solar")
 
 TAXA_ESTIMADA = {1: 0.50, 2: 0.95, 3: 1.40, 4: 1.65, 5: 1.85}
+# Altura minima (px) reservada para o painel de log na janela. Em telas
+# pequenas (1366x768) o conteudo das abas pedia mais altura do que existia e o
+# log era esmagado ate sumir; esta reserva garante que ele continue visivel.
+ALTURA_MIN_LOG = 190
+
 MESES_PAINEL = (
     "", "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
     "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro",
@@ -731,6 +736,103 @@ class CampoData(tb.Frame if tb is not None else tk.Frame):
         self.definir(dia)
 
 
+class AreaRolavel(tb.Frame if tb is not None else tk.Frame):
+    """Conteudo de aba com rolagem vertical e barra que aparece so quando
+    precisa.
+
+    Serve para telas pequenas: em vez de o conteudo da aba empurrar o log
+    para fora da janela, a aba rola dentro do proprio espaco. A roda do mouse
+    rola quando o ponteiro esta sobre a aba.
+    """
+
+    def __init__(self, mestre, padding: int = 10):
+        super().__init__(mestre)
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(0, weight=1)
+
+        self.canvas = tk.Canvas(self, highlightthickness=0, borderwidth=0)
+        if tb is not None:
+            try:
+                self.canvas.configure(bg=self._cor_fundo())
+            except Exception:
+                pass
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+
+        self.barra = tb.Scrollbar(
+            self, orient="vertical", command=self.canvas.yview,
+            bootstyle="secondary-round",
+        ) if tb is not None else tk.Scrollbar(
+            self, orient="vertical", command=self.canvas.yview
+        )
+        self.canvas.configure(yscrollcommand=self._ao_rolar)
+
+        self.corpo = tb.Frame(self.canvas, padding=padding) if tb is not None \
+            else tk.Frame(self.canvas, padx=padding, pady=padding)
+        self._janela = self.canvas.create_window(
+            (0, 0), window=self.corpo, anchor="nw"
+        )
+        self.corpo.bind("<Configure>", self._conteudo_mudou)
+        self.canvas.bind("<Configure>", self._canvas_mudou)
+        self.canvas.bind("<Enter>", self._ligar_roda)
+        self.canvas.bind("<Leave>", self._desligar_roda)
+        self._barra_visivel = False
+
+    def _cor_fundo(self) -> str:
+        try:
+            return str(self.winfo_toplevel().style.colors.bg)
+        except Exception:
+            return "#ffffff"
+
+    def _conteudo_mudou(self, _evento=None) -> None:
+        try:
+            self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        except Exception:
+            pass
+
+    def _canvas_mudou(self, evento) -> None:
+        # O conteudo acompanha a largura da aba (sem rolagem horizontal).
+        try:
+            self.canvas.itemconfigure(self._janela, width=evento.width)
+        except Exception:
+            pass
+        self._ajustar_barra()
+
+    def _ajustar_barra(self) -> None:
+        """Mostra a barra so quando o conteudo nao cabe na aba."""
+        precisa = False
+        try:
+            precisa = self.corpo.winfo_reqheight() > self.canvas.winfo_height() + 2
+        except Exception:
+            precisa = False
+        if precisa and not self._barra_visivel:
+            self.barra.grid(row=0, column=1, sticky="ns")
+            self._barra_visivel = True
+        elif not precisa and self._barra_visivel:
+            self.barra.grid_remove()
+            self._barra_visivel = False
+
+    def _ao_rolar(self, inicio, fim) -> None:
+        self.barra.set(inicio, fim)
+        self._ajustar_barra()
+
+    def _ligar_roda(self, _evento=None) -> None:
+        self.canvas.bind_all("<MouseWheel>", self._roda)
+
+    def _desligar_roda(self, _evento=None) -> None:
+        try:
+            self.canvas.unbind_all("<MouseWheel>")
+        except Exception:
+            pass
+
+    def _roda(self, evento) -> None:
+        if not self._barra_visivel:
+            return
+        try:
+            self.canvas.yview_scroll(int(-evento.delta / 120), "units")
+        except Exception:
+            pass
+
+
 class Tooltip:
     """Dica flutuante simples para explicar cada controle."""
 
@@ -957,11 +1059,11 @@ class Painel:
     def _montar(self) -> None:
         raiz = self.raiz
         raiz.columnconfigure(0, weight=1)
-        # As abas ficam com a altura natural do conteudo; o espaco extra da
-        # janela vai para o log (que e a area util de verdade durante a
-        # execucao). Antes a aba esticava e sobrava um vazio grande no meio.
-        raiz.rowconfigure(1, weight=0)   # abas (altura natural)
-        raiz.rowconfigure(2, weight=1)   # log (absorve o espaco extra)
+        # O log e a area util durante a execucao: fica sempre visivel com uma
+        # altura minima garantida (ALTURA_MIN_LOG eo texto dentro dele). O
+        # espaco que sobra vai para as abas.
+        raiz.rowconfigure(1, weight=1)   # abas (absorvem o que sobrar)
+        raiz.rowconfigure(2, weight=0, minsize=ALTURA_MIN_LOG)   # log
 
         self._cabecalho(raiz)
         self._corpo(raiz)
@@ -1043,15 +1145,25 @@ class Painel:
         self._tip(self.b_ajuda, "Mostra a explicação do programa e de cada botão.")
 
     def _corpo(self, raiz) -> None:
-        """Notebook com as abas Execucao e Configuracoes/Ferramentas."""
+        """Notebook com as abas Execucao e Configuracoes/Ferramentas.
+
+        Cada aba fica dentro de uma area rolavel: em tela pequena o conteudo
+        rola em vez de empurrar o log (que precisa ficar sempre visivel).
+        """
         self.nb = tb.Notebook(raiz)
-        self.nb.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 4))
-        self.tab_execucao = tb.Frame(self.nb, padding=10)
-        self.tab_config = tb.Frame(self.nb, padding=10)
+        self.nb.grid(row=1, column=0, sticky="nsew", padx=16, pady=(0, 4))
+        self.tab_execucao = tb.Frame(self.nb)
+        self.tab_config = tb.Frame(self.nb)
         self.nb.add(self.tab_execucao, text="  Execução  ")
         self.nb.add(self.tab_config, text="  Configurações e Ferramentas  ")
-        self._montar_aba_execucao(self.tab_execucao)
-        self._montar_aba_ferramentas(self.tab_config)
+
+        self._execucao = AreaRolavel(self.tab_execucao)
+        self._execucao.pack(fill="both", expand=True)
+        self._config = AreaRolavel(self.tab_config)
+        self._config.pack(fill="both", expand=True)
+
+        self._montar_aba_execucao(self._execucao.corpo)
+        self._montar_aba_ferramentas(self._config.corpo)
 
     # ---- aba 1: execucao ------------------------------------------------
     def _montar_aba_execucao(self, pai) -> None:

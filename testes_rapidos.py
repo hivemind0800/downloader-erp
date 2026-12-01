@@ -180,11 +180,74 @@ try:
 except Exception as exc:
     checar("sem testemunha nao bloqueia", False, f"levantou {exc!r}")
 
-# -------------------------------------------------- suspeitos/reabrir
+# ---------------------------------- timeout transitorio x sessao morta
+# 01/12/2026: o ERP soltou SuperChannelTimeoutException e seguiu gravando; o
+# programa tratava como sessao morta e abortava blocos que estavam indo bem.
+for linha, rotulo, fatal_esperado in (
+    ("RequestExceptionEventArgs", "aviso generico de canal", False),
+    ("SuperChannelTimeoutException: SuperChannel timeout", "timeout", False),
+    ("SuperChannelException: No connection available", "canal sem conexao", True),
+    ("System.Exception: Session could not be found.", "sessao morta", True),
+    ("SalvarDanfeXml|571|atualizando grid...", "linha normal", False),
+):
+    nl = bx.norm_text(linha)
+    checar(
+        f"classificacao de conexao: {rotulo}",
+        bx.erro_sessao_sem_timeout(nl) is fatal_esperado,
+        f"fatal={bx.erro_sessao_sem_timeout(nl)} esperado={fatal_esperado}",
+    )
+
+checar(
+    "timeout e transitorio",
+    bx.erro_conexao_transitoria(
+        bx.norm_text("SuperChannelTimeoutException: SuperChannel timeout")
+    ) is True,
+)
+checar(
+    "sessao morta nao e transitoria",
+    bx.erro_conexao_transitoria(
+        bx.norm_text("Session could not be found")
+    ) is False,
+)
+checar(
+    "limites de timeout definidos",
+    bx.Pista._MAX_TIMEOUTS_SEGUIDOS >= 1
+    and bx.Pista._LIMITE_TIMEOUT_ESPERA >= 300,
+    f"{bx.Pista._MAX_TIMEOUTS_SEGUIDOS} / {bx.Pista._LIMITE_TIMEOUT_ESPERA}s",
+)
+
+# ------------------------------------------ dia pendente nao vira falha
 TRAB_DIR = Path(tempfile.mkdtemp(prefix="baixador_trab_"))
 bx.TRABALHOS_DIR = TRAB_DIR
 bx.MANIFESTOS_DIR = tmp / "manifestos"
 bx.MANIFESTOS_DIR.mkdir(parents=True, exist_ok=True)
+
+trab_pend = bx.Trabalho(TRAB_DIR / "trabalho_pend.json")
+trab_pend.data = {
+    "versao": 1, "base": "teste", "inicio": "2025-03-01", "fim": "2025-03-31",
+    "pasta_xml": str(tmp / "acervo"),
+    "dias": {
+        "2025-03-01": {"status": bx.Trabalho.STATUS_OK},
+        "2025-03-02": {"status": bx.Trabalho.STATUS_PENDENTE},
+        "2025-03-03": {"status": bx.Trabalho.STATUS_SEM},
+    },
+}
+checar(
+    "rodada interrompida nao marca OK como pendente",
+    bx._dia_ainda_pendente(trab_pend, date(2025, 3, 1)) is False,
+)
+checar(
+    "rodada interrompida mantem PENDENTE",
+    bx._dia_ainda_pendente(trab_pend, date(2025, 3, 2)) is True,
+)
+checar(
+    "rodada interrompida nao mexe em SEM REGISTROS",
+    bx._dia_ainda_pendente(trab_pend, date(2025, 3, 3)) is False,
+)
+checar(
+    "sem trabalho nao marca nada",
+    bx._dia_ainda_pendente(None, date(2025, 3, 2)) is False,
+)
 
 trab = bx.Trabalho(TRAB_DIR / "trabalho_teste.json")
 trab.data = {

@@ -306,11 +306,66 @@ def erro_sessao_texto(nl: str) -> bool:
         x in nl for x in ("could not", "nao encontrada", "expirad", "perdid")
     ):
         return True
-    # Canal RPC caido: a sessao morre junto.
+    # Canal RPC caido de vez: a sessao morre junto.
     if "superchannelexception" in nl or "no connection available" in nl:
         return True
     if "requestexceptioneventargs" in nl:
         return True
+    return False
+
+
+# Marcadores de um TIMEOUT transitorio do canal RPC. O ERP registra
+# "SuperChannelTimeoutException" quando uma chamada demorou demais, mas ele
+# mesmo continua salvando em seguida (o log mostra "atualizando grid..." e
+# novos documentos depois do timeout). Tratar isso como sessao morta abortava
+# blocos inteiros que estavam indo bem -- foi o que derrubou 3 rodadas em
+# 01/12/2026 sem que o ERP tivesse realmente caido.
+TIMEOUT_TRANSITORIO_MARCADORES = (
+    "superchanneltimeout",
+    "timeout",
+    "timed out",
+)
+
+
+def erro_conexao_transitoria(nl: str) -> bool:
+    """True quando o erro do log e um timeout que o ERP costuma superar.
+
+    Diferente de `erro_sessao_texto`: aqui NAO ha prova de que a sessao morreu.
+    Serve para esperar/repetir em vez de abortar a rodada e jogar fora os dias.
+    """
+    if not nl:
+        return False
+    # Prova de sessao morta: nunca e transitorio.
+    if "sessionnotfound" in nl or "session could not be found" in nl:
+        return False
+    if "no connection available" in nl:
+        return False
+    return any(m in nl for m in TIMEOUT_TRANSITORIO_MARCADORES)
+
+
+def erro_sessao_sem_timeout(nl: str) -> bool:
+    """Sessao morta confirmada, ignorando avisos genericos de canal/timeout.
+
+    `RequestExceptionEventArgs` e `Channel_OnException` sao apenas avisos de que
+    o canal teve um problema -- nos incidentes de 01/12/2026 eles vinham junto
+    de "SuperChannelTimeoutException" e o ERP seguia gravando normalmente. Por
+    isso so contam como prova os marcadores duros: sessao inexistente ou canal
+    sem conexao. O resto e tratado como transitorio e confirmado pelo progresso
+    (se o ERP parar de gravar, ai sim vira falha).
+    """
+    if not nl:
+        return False
+    if "sessionnotfound" in nl or "session could not be found" in nl:
+        return True
+    if "sessao" in nl and any(
+        x in nl for x in ("nao encontrada", "expirad", "perdid")
+    ):
+        return True
+    if "no connection available" in nl:
+        return True
+    # SuperChannelException so sem indicio de timeout.
+    if "superchannelexception" in nl:
+        return not any(m in nl for m in TIMEOUT_TRANSITORIO_MARCADORES)
     return False
 
 
@@ -4682,6 +4737,10 @@ class ERP:
         amostra: Optional[tuple[int, int]] = None
         ultima_amostra_em = 0.0
         hung_desde: Optional[float] = None
+        # Timeout transitorio do canal RPC: tolera alguns seguidos antes de
+        # tratar como conexao perdida (igual ao modo com varias abas).
+        timeouts_seguidos = 0
+        timeout_desde: Optional[float] = None
         limite_silencio = limite_sem_progresso(self.cfg, False)
         limite_silencio_erp = limite_sem_progresso(self.cfg, True)
         intervalo = max(1.0, float(self.cfg.intervalo_amostragem))
@@ -4715,10 +4774,32 @@ class ERP:
                                 or "atualizando grid" in nl
                             ):
                                 ultimo_progresso = time.time()
+                                # Voltou a gravar: o canal esta vivo de novo.
+                                timeouts_seguidos = 0
+                                timeout_desde = None
                         msg = self.erro_conexao_salvamento(novas)
                         if msg:
-                            self.erro_conexao = True
+                            msg_nl = norm_text(msg)
                             self.ultimo_erro_dialogo = msg
+                            if erro_conexao_transitoria(msg_nl) or not \
+                                    erro_sessao_sem_timeout(msg_nl):
+                                # Timeout/aviso de canal: o ERP costuma retomar
+                                # sozinho. Nao aborta na hora; espera voltar a
+                                # gravar (limite em timeouts_seguidos/tempo).
+                                if timeout_desde is None:
+                                    timeout_desde = time.time()
+                                timeouts_seguidos += 1
+                                self.log.warn(
+                                    f"ERP lento/travando no canal durante o "
+                                    f"salvamento; aguardando retomar "
+                                    f"({timeouts_seguidos}/"
+                                    f"{Pista._MAX_TIMEOUTS_SEGUIDOS})."
+                                )
+                                sinal_painel(
+                                    "salvando", "ERP lento, aguardando retomar"
+                                )
+                                continue
+                            self.erro_conexao = True
                             self.log.error(
                                 f"ERP log durante o salvamento: {msg}"
                             )
@@ -4727,7 +4808,7 @@ class ERP:
                                     self.abortar_salvamento(form)
                                 except Exception:
                                     pass
-                            if erro_sessao_texto(norm_text(msg)):
+                            if erro_sessao_texto(msg_nl):
                                 self.erro_sessao = True
                                 raise ErroSessaoERP(f"ERP: {msg}")
                             raise ErroERP(f"ERP: {msg}")
@@ -4735,6 +4816,30 @@ class ERP:
                     raise
                 except Exception as exc:
                     self.log.warn(f"Nao consegui ler o log durante o salvamento: {exc}")
+
+            # Timeout(s) tolerados: se o ERP nao voltar a gravar, ai sim desiste.
+            if timeout_desde is not None:
+                esperando = time.time() - timeout_desde
+                if (
+                    timeouts_seguidos > Pista._MAX_TIMEOUTS_SEGUIDOS
+                    or esperando > Pista._LIMITE_TIMEOUT_ESPERA
+                ):
+                    self.log.error(
+                        "O ERP ficou "
+                        f"{human_duration(esperando)} sem gravar depois de "
+                        f"{timeouts_seguidos} timeout(s); tratando como conexao "
+                        "perdida."
+                    )
+                    if self.cfg.abortar_em_timeout:
+                        try:
+                            self.abortar_salvamento(form)
+                        except Exception:
+                            pass
+                    self.erro_conexao = True
+                    self.erro_sessao = True
+                    raise ErroSessaoERP(
+                        "o ERP parou de responder depois de varios timeouts"
+                    )
             try:
                 f = auto.ControlFromHandle(hwnd_form)
                 sinais = self.indicadores_processamento(f)
@@ -5599,8 +5704,37 @@ def bloco_sem_registros_confiavel(
     return True
 
 
+def _dia_ainda_pendente(trabalho: Optional["Trabalho"], d: date) -> bool:
+    """True se o dia ainda nao foi concluido no trabalho.
+
+    Serve para nao marcar como FALHA um dia que nem chegou a ser tentado (nem
+    ja estava OK): rodada interrompida por conexao nao e falha do dia.
+    """
+    if trabalho is None:
+        return False
+    try:
+        item = (trabalho.data.get("dias") or {}).get(d.isoformat()) or {}
+        return str(item.get("status") or "") not in (
+            Trabalho.STATUS_OK, Trabalho.STATUS_SEM, Trabalho.STATUS_JA,
+        )
+    except Exception:
+        return False
+
+
 @dataclass
 class Pista:
+    # Quantos timeouts seguidos (sem nenhum documento novo) o robo tolera antes
+    # de considerar que o ERP realmente caiu. Um timeout isolado nao e queda:
+    # o log do ERP mostra gravacao normal logo depois dele. O limite geral de
+    # estagnacao (timeout_sem_progresso, 900 s) continua sendo a rede de
+    # seguranca final.
+    _MAX_TIMEOUTS_SEGUIDOS = 5
+    # Tempo maximo (s) esperando o ERP voltar a gravar depois de um timeout.
+    # 10 min: o ERP pode ficar varios minutos so processando um bloco grande
+    # (o log mostra "atualizando grid..." sem soltar XML), e desistir em 3 min
+    # derrubava blocos que estavam indo bem.
+    _LIMITE_TIMEOUT_ESPERA = 600.0
+
     indice: int
     form: object
     aberta_pelo_script: bool = False
@@ -5625,6 +5759,10 @@ class Pista:
     bloco: Optional[Bloco] = None
     contagem_dias: dict = field(default_factory=dict)
     reconexoes: int = 0
+    # Timeout transitorio do canal RPC: quantos seguidos e desde quando. Eles
+    # nao abortam o bloco na hora; so viram falha se o ERP parar de gravar.
+    timeouts_seguidos: int = 0
+    timeout_desde: Optional[float] = None
 
     @property
     def dias(self) -> list[date]:
@@ -5920,6 +6058,10 @@ def executar_lote_paralelo(
             p.staging = None
             p.manifest = None
             p.contagem_dias = {}
+        # Cada bloco/tentativa comeca zerado na contagem de timeouts: o que
+        # importa e o ERP estar gravando agora, nao o que houve no bloco anterior.
+        p.timeouts_seguidos = 0
+        p.timeout_desde = None
         try:
             erp.ativar_form(p.form)
             if p.eh_bloco:
@@ -6399,29 +6541,95 @@ def executar_lote_paralelo(
                                 p.contagem_dias.get(data_linha, 0) + 1
                             )
                             p.ultima_mudanca = agora
-                    # Canal RPC/sessao caiu durante o save: nao adianta esperar.
+                            # Voltou a gravar: o canal esta vivo de novo.
+                            p.timeouts_seguidos = 0
+                            p.timeout_desde = None
+                    # Canal RPC/sessao caiu durante o save.
+                    #
+                    # Nem todo erro aqui e sessao morta: o ERP tambem registra
+                    # "SuperChannelTimeoutException" quando UMA chamada demorou,
+                    # e segue salvando normalmente logo depois (foi o caso de
+                    # 01/12/2026: o log mostrava "atualizando grid..." e novos
+                    # documentos DEPOIS do timeout, e mesmo assim a rodada
+                    # abortou 5 blocos que estavam indo bem).
+                    #
+                    # Por isso a decisao agora separa os dois casos:
+                    #  - sessao/canal morto de verdade -> SessaoExpirada;
+                    #  - timeout transitorio -> tolera, esperando que o ERP
+                    #    volte a gravar dentro de `_LIMITE_TIMEOUT_ESPERA`.
                     for linha in novas:
-                        if erro_sessao_texto(norm_text(linha)):
-                            log.error(
-                                f"[aba{p.indice + 1}] o ERP perdeu a conexao "
-                                "com o servidor durante o salvamento."
+                        erro_nl = norm_text(linha)
+                        # Timeout do canal E reconhecido aqui tambem: ele nao
+                        # aparece em `erro_sessao_texto` (que so cobre sessao
+                        # morta), e sem esta linha o timeout passava batido.
+                        transitorio = erro_conexao_transitoria(erro_nl)
+                        if not transitorio and not erro_sessao_texto(erro_nl):
+                            continue
+                        if transitorio or not erro_sessao_sem_timeout(erro_nl):
+                            # Timeout (ou aviso generico de canal): o ERP
+                            # costuma retomar sozinho. Comeca/continua a
+                            # contagem em vez de abortar na hora.
+                            if p.timeout_desde is None:
+                                p.timeout_desde = agora
+                            p.timeouts_seguidos += 1
+                            log.warn(
+                                f"[aba{p.indice + 1}] timeout/aviso de canal do "
+                                "ERP durante o salvamento; esperando retomar "
+                                f"({p.timeouts_seguidos}/"
+                                f"{Pista._MAX_TIMEOUTS_SEGUIDOS})."
                             )
-                            try:
-                                erp.ativar_form(p.form)
-                                erp.abortar_salvamento(p.form)
-                            except Exception:
-                                pass
-                            # Nao fecha o bloco como concluido: o que veio esta
-                            # no staging e o proprio laco recoloca o bloco na
-                            # fila para ser refeito depois de reconectar.
-                            raise SessaoExpirada(
-                                "o ERP perdeu a conexao com o servidor "
-                                "(Session could not be found)"
+                            sinal_painel(
+                                "salvando",
+                                f"aba {p.indice + 1} {p.dia:%d/%m}: "
+                                "ERP lento, aguardando retomar",
                             )
+                            return
+                        log.error(
+                            f"[aba{p.indice + 1}] o ERP perdeu a conexao "
+                            "com o servidor durante o salvamento."
+                        )
+                        try:
+                            erp.ativar_form(p.form)
+                            erp.abortar_salvamento(p.form)
+                        except Exception:
+                            pass
+                        # Nao fecha o bloco como concluido: o que veio esta
+                        # no staging e o proprio laco recoloca o bloco na
+                        # fila para ser refeito depois de reconectar.
+                        raise SessaoExpirada(
+                            "o ERP perdeu a conexao com o servidor "
+                            "(Session could not be found)"
+                        )
         except SessaoExpirada:
             raise
         except Exception:
             pass
+
+        # Timeout(s) tolerados: se o ERP nao voltar a gravar, ai sim desiste.
+        if p.timeout_desde is not None:
+            esperando = agora - p.timeout_desde
+            if (
+                p.timeouts_seguidos > Pista._MAX_TIMEOUTS_SEGUIDOS
+                or esperando > Pista._LIMITE_TIMEOUT_ESPERA
+            ):
+                log.error(
+                    f"[aba{p.indice + 1}] o ERP ficou "
+                    f"{human_duration(esperando)} sem gravar depois de "
+                    f"{p.timeouts_seguidos} timeout(s); tratando como conexao "
+                    "perdida."
+                )
+                try:
+                    erp.ativar_form(p.form)
+                    erp.abortar_salvamento(p.form)
+                except Exception:
+                    pass
+                p.timeout_desde = None
+                p.timeouts_seguidos = 0
+                raise SessaoExpirada(
+                    "o ERP parou de responder depois de varios timeouts "
+                    "(sem gravar por "
+                    f"{human_duration(esperando)})"
+                )
 
         # Os indicadores do proprio ERP: o botao "Salvando N..." (contador) e o
         # "Abortar Processamento" (ativo = ERP ainda processando). Enquanto
@@ -6580,6 +6788,9 @@ def executar_lote_paralelo(
 
     abortado = False
     sessao_expirada = False
+    # Motivo real da parada por conexao (timeout acumulado x sessao morta),
+    # para o resumo final e o log dizerem a verdade.
+    ultimo_motivo_conexao = ""
     # Sinalizado pelo monitoramento quando o canal caiu; o laco espera o ERP
     # reconectar antes de preparar o proximo bloco.
     reconectar_pendente = [False]
@@ -6632,6 +6843,7 @@ def executar_lote_paralelo(
                         abortado = True
                         break
                     except SessaoExpirada as exc:
+                        ultimo_motivo_conexao = str(exc).strip()
                         log.error(f"ERP sem conexao durante o salvamento: {exc}")
                         # O bloco volta para a fila e a aba fica livre: o laco
                         # reconecta e refaz. O que chegou ficou no staging.
@@ -6652,13 +6864,15 @@ def executar_lote_paralelo(
                             )
                             if p.bloco is not None:
                                 for d_queda in p.bloco.dias:
-                                    estado.set(
-                                        d_queda, status="falha",
-                                        mensagem=(
-                                            "rodada parada: ERP sem conexao "
-                                            "(limite de reconexoes)"
-                                        ),
-                                    )
+                                    if _dia_ainda_pendente(trabalho, d_queda):
+                                        estado.set(
+                                            d_queda,
+                                            status=Trabalho.STATUS_PENDENTE,
+                                            mensagem=(
+                                                "aguardando: ERP sem conexao "
+                                                "(limite de reconexoes)"
+                                            ),
+                                        )
                             p.fase = "livre"
                             p.dia = None
                             p.bloco = None
@@ -6695,12 +6909,20 @@ def executar_lote_paralelo(
                     sinal_painel("fim", "ERP sem conexao com o servidor")
                     sessao_expirada = True
                     abortado = True
+                    # Os blocos que ainda nao comecaram ficam PENDENTES: nao
+                    # houve falha deles, so nao deu tempo. Antes viravam FALHA e
+                    # poluiam o trabalho, exigindo "Retentar falhas" para nada.
                     for bloco_restante in fila:
                         for d_restante in bloco_restante.dias:
-                            estado.set(
-                                d_restante, status="falha",
-                                mensagem="rodada parada: ERP sem conexao",
-                            )
+                            if _dia_ainda_pendente(trabalho, d_restante):
+                                estado.set(
+                                    d_restante,
+                                    status=Trabalho.STATUS_PENDENTE,
+                                    mensagem=(
+                                        "aguardando: rodada parada por falta de "
+                                        "conexao com o ERP"
+                                    ),
+                                )
                     fila.clear()
                     break
                 reconectar_pendente[0] = False
@@ -6871,14 +7093,18 @@ def executar_lote_paralelo(
     print()
     print("=" * 78)
     if sessao_expirada:
+        motivo = (
+            str(ultimo_motivo_conexao).strip()
+            or "o ERP perdeu a conexao com o servidor"
+        )
         print(
-            "*** RODADA INTERROMPIDA: o ERP perdeu a conexao com o servidor. ***\n"
-            "Verifique a rede, faca login de novo no ERP e use "
-            "'Continuar trabalho' para retomar de onde parou."
+            f"*** RODADA INTERROMPIDA: {motivo}. ***\n"
+            "Verifique a rede. Se o ERP estiver travado, faca login de novo "
+            "nele; depois use 'Continuar trabalho' para retomar de onde parou."
         )
         log.error(
-            "Rodada interrompida: o ERP perdeu a conexao com o servidor "
-            "(Session could not be found). Verifique a rede e faca login."
+            f"Rodada interrompida: {motivo}. Verifique a rede e, se preciso, "
+            "faca login de novo no ERP."
         )
         sinal_painel(
             "fim", "ERP sem conexao com o servidor - verifique e continue"

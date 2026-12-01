@@ -498,12 +498,17 @@ Hoje o comportamento é:
 - o erro é detectado em **três caminhos**: diálogo do ERP, log do BackOffice
   (`FormLoteNFe.doPesquisa`, `SessionNotFoundException`, `SuperChannelException`,
   `No connection available`, `RequestExceptionEventArgs`) e log do salvamento;
+- **timeout transitório é tolerado**: `SuperChannelTimeoutException` (e o aviso genérico
+  `RequestExceptionEventArgs`/`Channel_OnException`) **não** aborta na hora. O ERP registra esse
+  timeout quando uma chamada demora e continua gravando em seguida, então o programa espera ele
+  retomar. Só trata como queda quando o ERP fica **5 timeouts seguidos** sem gravar nenhum documento
+  ou **10 minutos** sem progresso — aí a sessão é considerada perdida de verdade;
 - o dia em andamento fica **FALHA** (nunca SEM REGISTROS);
 - **reconexão automática**: o programa espera a conexão voltar (`espera_reconexao`, padrão 90 s,
   verificando a porta do ERP) e **refaz o dia/bloco sozinho**, até `tentativas_reconexao` vezes
   (padrão 2). Quem perdeu só uma oscilação de rede não precisa fazer nada;
-- se o ERP não voltar, **os dias restantes da fila ficam FALHA** (`rodada parada: ...`), para não
-  ficarem pendentes como se nada tivesse acontecido, e a rodada termina com:
+- se o ERP não voltar, **os dias da fila que nem começaram voltam a PENDENTE** (não viram FALHA, já
+  que não falharam: só não deu tempo), e a rodada termina com:
   `*** RODADA INTERROMPIDA: o ERP perdeu a conexao com o servidor. *** Verifique a rede, faca
   login de novo no ERP e use 'Continuar trabalho' para retomar.`;
 - a confirmação do “0 registros” recusa explicitamente esse caso **e** faz uma pesquisa de
@@ -1063,6 +1068,11 @@ ajusto o tratamento (fechar, repetir, abortar o dia ou parar tudo).
   e refaz o dia/bloco antes de encerrar a rodada (padrão 2; 0 desliga a reconexão automática).
 - **espera_reconexao**: segundos esperando a conexão com o servidor do ERP voltar, por tentativa
   (padrão 90). Enquanto espera, o painel mostra "aguardando o ERP reconectar".
+- **timeout transitório**: não há campo no `config.json` — o limite é fixo no código
+  (`Pista._MAX_TIMEOUTS_SEGUIDOS = 5` e `Pista._LIMITE_TIMEOUT_ESPERA = 600 s`). Um
+  `SuperChannelTimeoutException` isolado não aborta a rodada; só vira queda quando o ERP para de
+  gravar por completo (5 timeouts seguidos ou 10 min sem documento novo). Ajuste essas duas
+  constantes em `baixar_xml.py` se precisar de mais ou menos tolerância.
 - **atualizacao_auto**: verifica sozinho ao abrir o painel, no máximo uma vez a cada
   `atualizacao_intervalo_horas` (padrão true). Nunca instala sem confirmação.
 - **atualizacao_canal**: `"estavel"` (release `latest`) ou `"pre"` (inclui pre-releases).
