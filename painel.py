@@ -139,8 +139,9 @@ AJUDA = (
     "• Validar antes de continuar: se marcado, os dias OK são validados antes "
     "de continuar e a rodada para se faltar arquivo. Desmarque para continuar "
     "sem validar (ou confirme no aviso de bloqueio).\n"
-    "• Criar/continuar período: cria um JSON novo para o período ou retoma o "
-    "existente. “Novo trabalho” força um JSON novo, mesmo se já existir.\n"
+    "• Criar Novo Trabalho: cria SEMPRE um JSON novo para o período "
+    "informado (instância + empresa escolhidas). Para retomar um trabalho "
+    "que já existe, escolha-o na lista e use Continuar Trabalho.\n"
     "• Testar automação: marca e desmarca um dia no ERP, mas NÃO salva XML "
     "nem altera o trabalho. Use para ver se a rotina funciona nesta máquina.\n"
     "• Diagnóstico: gera um ZIP com logs, estado, trabalho e trecho do log do "
@@ -869,8 +870,13 @@ class Tooltip:
             self.tip.attributes("-topmost", True)
         except Exception:
             pass
+        # Texto dinamico: se o widget tiver `tip_texto`, usa o valor atual.
+        try:
+            texto = getattr(self.widget, "tip_texto", None) or self.texto
+        except Exception:
+            texto = self.texto
         tk.Label(
-            self.tip, text=self.texto, justify="left", background="#fffbe6",
+            self.tip, text=texto, justify="left", background="#fffbe6",
             foreground="#1f2937", relief="solid", borderwidth=1,
             wraplength=380, font=("Segoe UI", 9), padx=6, pady=4,
         ).pack()
@@ -958,7 +964,6 @@ class Painel:
             value=bx._fmt_se_possivel(self.cfg.periodo_fim)
         )
         self.teste_var = tk.StringVar(value=datetime.now().strftime("%d/%m/%Y"))
-        self.novo_var = tk.BooleanVar(value=False)
         self.foco_var = tk.BooleanVar(value=True)
         self.data_dica_var = tk.StringVar(value="")
         self.modo_trabalho_var = tk.BooleanVar(
@@ -971,6 +976,11 @@ class Painel:
             value=bool(getattr(self.cfg, "conferir_antes_continuar", True))
         )
         self.trabalho_var = tk.StringVar()
+        # Empresa/filial dentro da instancia. Lista vazia = todas.
+        self.empresa_novo_var = tk.StringVar()
+        self.empresa_novo_dica_var = tk.StringVar(value="todas as empresas")
+        self.empresas: list[bx.Empresa] = []
+        self._emp_identificando = False
         repo_painel = ""
         if updater is not None:
             try:
@@ -1002,9 +1012,22 @@ class Painel:
         self._atualizar_dica()
         self._dica_data()
         self._atualizar_pasta_resumo()
-        self._alternar_modo_trabalho(salvar=False)
+        # Aplica o estado salvo (icone do modo trabalho + foco do painel).
+        self._aplicar_estado_modo(salvar=False)
         self._adotar_pasta_da_instancia()
         self._refresh_trabalhos()
+        # Carrega a lista de empresas salva no config (se houver).
+        try:
+            self.empresas = [
+                bx.Empresa.de_dict(d) for d in (self.cfg.empresas or [])
+            ]
+            self._preencher_combo_empresas()
+            # O novo trabalho comeca com a empresa atual (facilita o uso).
+            self._preencher_combo_novo()
+            if self.cfg.empresa:
+                self._selecionar_empresa_novo(self.cfg.empresa)
+        except Exception:
+            pass
         # O badge acompanha o status_var (mesma fonte de verdade de antes).
         self.status_var.trace_add("write", self._status_badge_atualizado)
         self._status_badge_atualizado()
@@ -1080,11 +1103,6 @@ class Painel:
         tb.Label(titulos, text="Baixador XML", style="Titulo.TLabel").grid(
             row=0, column=0, sticky="w"
         )
-        tb.Label(
-            titulos,
-            text=f"Adaptive Business  •  Staging + Manifesto  •  v{VERSAO_APP}",
-            style="Sub.TLabel", bootstyle="secondary",
-        ).grid(row=1, column=0, sticky="w")
 
         # Instancia no topo: fica visivel em qualquer aba (antes so existia em
         # Configuracoes). O nome da pasta do acervo acompanha a instancia.
@@ -1104,7 +1122,7 @@ class Painel:
             cab, textvariable=self.pasta_resumo_var, style="Dica.TLabel",
             bootstyle="secondary", anchor="w", justify="left",
         )
-        self.lbl_pasta_inst.grid(row=2, column=0, columnspan=4, sticky="w",
+        self.lbl_pasta_inst.grid(row=3, column=0, columnspan=4, sticky="w",
                                  pady=(2, 0))
         self.e_inst.bind("<Return>", self._instancia_editada)
         self.e_inst.bind("<FocusOut>", self._instancia_editada)
@@ -1112,12 +1130,25 @@ class Painel:
         # em andamento ja recebeu esse valor).
         self._travar(self.e_inst)
 
+        # A empresa NAO fica mais aqui no topo: ela pertence ao trabalho, e o
+        # seletor fica junto de "Criar Novo Trabalho" (e no Editar Trabalho).
+
         self.status_badge = tb.Label(
             cab, textvariable=self.status_curto_var,
             bootstyle="inverse-info", padding=(10, 4), anchor="center",
-            font=("Segoe UI", 9, "bold"),
+            font=("Segoe UI", 9, "bold"), width=30,
         )
-        self.status_badge.grid(row=0, column=3, sticky="e")
+        self.status_badge.grid(row=0, column=4, sticky="e")
+
+        # Modo trabalho: um botao-icone no topo, ao lado da Ajuda. Clique liga,
+        # clique de novo desliga. O estado aparece pela cor do icone (azul =
+        # ligado, cinza = desligado); a explicacao fica na dica.
+        self.b_modo = tb.Button(
+            cab, bootstyle="link", padding=(8, 4), width=3,
+            command=self._alternar_modo_trabalho,
+        )
+        self.b_modo.grid(row=0, column=3, sticky="e", padx=(0, 10))
+        self._travar(self.b_modo)
 
         # Ajuda no cabecalho (texto longo saiu do topo da janela).
         self.b_ajuda = tb.Button(
@@ -1126,6 +1157,14 @@ class Painel:
         )
         self.b_ajuda.grid(row=0, column=2, sticky="e", padx=(0, 12))
         self._ocultar(self.b_ajuda)
+
+        self._tip(
+            self.b_modo,
+            "Modo trabalho: o robô só pede o mouse/teclado quando vai preparar "
+            "os dias. Antes, aparece um aviso com contagem regressiva e botão "
+            "Prorrogar. Enquanto o ERP só está salvando, o computador é seu. "
+            "Tempo do aviso e detalhes em Ajuda.",
+        )
 
         self._tip(
             self.e_inst,
@@ -1169,51 +1208,10 @@ class Painel:
     def _montar_aba_execucao(self, pai) -> None:
         pai.columnconfigure(0, weight=1)
 
-        # --- Modo trabalho (destaque) ---
-        # Enquanto o ERP so salva, o operador usa o PC. Antes de cada preparacao
-        # o robo avisa com contagem e deixa prorrogar.
-        modo_lf = tb.Labelframe(
-            pai, text=" Modo trabalho — use o computador enquanto baixa ",
-            padding=(12, 8), bootstyle="warning",
-        )
-        self.modo_lf = modo_lf
-        modo_lf.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-        modo_lf.columnconfigure(1, weight=1)
-
-        chk_modo = tb.Checkbutton(
-            modo_lf, text="Ligado", variable=self.modo_trabalho_var,
-            bootstyle="warning-round-toggle",
-            command=lambda: self._alternar_modo_trabalho(salvar=True),
-        )
-        chk_modo.grid(row=0, column=0, sticky="w")
-        self.lbl_modo = tb.Label(
-            modo_lf, text="", style="Sub.TLabel", wraplength=700, justify="left",
-        )
-        self.lbl_modo.grid(row=0, column=1, sticky="w", padx=(12, 0))
-
-        linha_aviso = tb.Frame(modo_lf)
-        linha_aviso.grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
-        tb.Label(linha_aviso, text="Aviso antes de usar o PC:").pack(side="left")
-        spin_aviso = tb.Spinbox(
-            linha_aviso, from_=1, to=30, width=4,
-            textvariable=self.aviso_var,
-        )
-        spin_aviso.pack(side="left", padx=(6, 4))
-        tb.Label(
-            linha_aviso, text="minuto(s)", bootstyle="secondary",
-        ).pack(side="left")
-        tb.Label(
-            linha_aviso,
-            text="  ·  o aviso tem “Prorrogar” para você ganhar mais tempo",
-            bootstyle="secondary", style="Dica.TLabel",
-        ).pack(side="left")
-        self.aviso_var.trace_add(
-            "write", lambda *_: self._alternar_modo_trabalho(salvar=True)
-        )
-
-        # --- Novo periodo ---
-        novo_lf = tb.Labelframe(pai, text=" Novo Período ", padding=(10, 6))
-        novo_lf.grid(row=2, column=0, sticky="ew")
+        # --- Criar novo trabalho (em cima) ---
+        # Independente do que esta selecionado: sempre cria um JSON novo.
+        novo_lf = tb.Labelframe(pai, text=" Criar Novo Trabalho ", padding=(10, 6))
+        novo_lf.grid(row=0, column=0, sticky="ew")
         novo_lf.columnconfigure(3, weight=1)
         tb.Label(novo_lf, text="De").grid(row=0, column=0, sticky="w")
         e_de = CampoData(novo_lf, self.de_var, width=11, ao_mudar=self._dica_data)
@@ -1224,35 +1222,58 @@ class Painel:
                           ao_mudar=self._dica_data)
         e_ate.grid(row=0, column=3, sticky="w", padx=(4, 10))
 
-        chk_novo = tb.Checkbutton(
-            novo_lf, text="Novo trabalho (novo JSON)", variable=self.novo_var,
-            bootstyle="round-toggle",
-        )
-        chk_novo.grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
-
         self.btn_periodo = tb.Button(
-            novo_lf, text="Criar / Continuar Período", command=self._periodo,
-            bootstyle="primary", width=24,
+            novo_lf, text="Criar Novo Trabalho", command=self._periodo,
+            bootstyle="primary", width=22,
         )
-        self.btn_periodo.grid(row=1, column=3, sticky="e", pady=(6, 0))
-
-        tb.Label(
-            novo_lf,
-            text=("Datas: digite 01/01/2021, 01-01-2021 ou 01012021 — ou clique "
-                  "no ▦ para abrir o calendário.  ·  Para outra instância: mude "
-                  "a Instância no topo da janela e marque “Novo trabalho”."),
-            style="Dica.TLabel", bootstyle="secondary", wraplength=760,
-            justify="left",
-        ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        self.btn_periodo.grid(row=0, column=4, sticky="e", padx=(8, 0))
 
         tb.Label(
             novo_lf, textvariable=self.data_dica_var, style="Dica.TLabel",
             bootstyle="info", justify="left",
-        ).grid(row=3, column=0, columnspan=4, sticky="w", pady=(2, 0))
+        ).grid(row=1, column=0, columnspan=5, sticky="w", pady=(4, 0))
 
-        # --- Trabalho existente ---
-        trab = tb.Labelframe(pai, text=" Trabalho Existente ", padding=(10, 6))
-        trab.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+        # Empresa DESTE trabalho novo. A lista vem do botao "Identificar
+        # empresas" (que fica aqui, ao lado). "Todas as empresas" equivale a
+        # nao selecionar nenhuma empresa no ERP.
+        emp_linha = tb.Frame(novo_lf)
+        emp_linha.grid(row=2, column=0, columnspan=5, sticky="w", pady=(6, 0))
+        tb.Label(emp_linha, text="Empresa deste trabalho:").pack(side="left")
+        self.combo_emp_novo = tb.Combobox(
+            emp_linha, textvariable=self.empresa_novo_var,
+            state="readonly", width=30,
+        )
+        self.combo_emp_novo.pack(side="left", padx=(6, 8))
+        self.combo_emp_novo.bind(
+            "<<ComboboxSelected>>", lambda _e: self._empresa_novo_escolhida()
+        )
+        self.b_empresas = tb.Button(
+            emp_linha, text="Identificar empresas",
+            command=self._identificar_empresas, bootstyle="info-outline",
+        )
+        self.b_empresas.pack(side="left", padx=(0, 8))
+        tb.Label(
+            emp_linha, textvariable=self.empresa_novo_dica_var,
+            style="Dica.TLabel", bootstyle="secondary",
+        ).pack(side="left")
+        self._travar(self.combo_emp_novo)
+        self._travar(self.b_empresas)
+        self._ocultar(self.b_empresas)
+        self._tip(
+            self.combo_emp_novo,
+            "Empresa/filial que ESTE trabalho vai baixar. \"Todas as "
+            "empresas\" equivale a não selecionar nenhuma empresa no ERP.",
+        )
+        self._tip(
+            self.b_empresas,
+            "Abre o ERP e lê a lista de empresas desta instância. Depois "
+            "escolha no combo. O ERP precisa estar aberto e logado.",
+        )
+
+        # --- Trabalho selecionado (embaixo) ---
+        # "Continuar" so age no trabalho escolhido aqui.
+        trab = tb.Labelframe(pai, text=" Trabalho ", padding=(10, 6))
+        trab.grid(row=1, column=0, sticky="ew", pady=(8, 0))
         trab.columnconfigure(0, weight=1)
 
         linha = tb.Frame(trab)
@@ -1262,12 +1283,50 @@ class Painel:
                                  state="readonly")
         self.combo.grid(row=0, column=0, sticky="ew")
         self.combo.bind("<<ComboboxSelected>>", lambda _e: self._mostrar_trabalho())
-        b_atualizar = tb.Button(linha, text="Atualizar",
-                                command=self._refresh_trabalhos)
-        b_atualizar.grid(row=0, column=1, padx=(8, 0))
-        b_exportar = tb.Button(linha, text="Exportar Mensais",
-                               command=self._exportar)
-        b_exportar.grid(row=0, column=2, padx=(8, 0))
+
+        # Acao principal: continua o trabalho escolhido no combo. Em destaque,
+        # ao lado dos icones de manutencao.
+        self.btn_continuar = tb.Button(
+            linha, text="  Continuar", command=self._continuar,
+            bootstyle="success", state="disabled", padding=(12, 5),
+        )
+        self.btn_continuar.grid(row=0, column=1, sticky="w", padx=(8, 0))
+
+        b_atualizar = self._botao_icone(
+            linha, "arrow-clockwise", self._refresh_trabalhos,
+            "Atualizar a lista de trabalhos",
+        )
+        b_atualizar.grid(row=0, column=2, padx=(8, 0))
+        b_exportar = self._botao_icone(
+            linha, "file-earmark-spreadsheet", self._exportar,
+            "Exportar Mensais — gera o CSV do trabalho escolhido",
+        )
+        b_exportar.grid(row=0, column=3, padx=(6, 0))
+        # Retentar: refaz so os dias em FALHA (seta circular + alerta).
+        self.btn_retentar = self._botao_icone(
+            linha, "arrow-repeat", self._retentar_falhas,
+            "Retentar Falhas — refaz SOMENTE os dias em FALHA do trabalho "
+            "escolhido (não valida o acervo antes)",
+            habilitavel=True,
+        )
+        self.btn_retentar.grid(row=0, column=4, padx=(6, 0))
+        # Reconferir: pesquisa de novo os dias duvidosos (lupa + check).
+        self.btn_reconferir = self._botao_icone(
+            linha, "search", self._reconferir_dias,
+            "Reconferir Dias — refaz no ERP os dias SEM REGISTROS e os dias em "
+            "FALHA que têm prova de registros. Mostra a lista com o motivo de "
+            "cada dia antes de começar; nada é apagado",
+            habilitavel=True,
+        )
+        self.btn_reconferir.grid(row=0, column=5, padx=(6, 0))
+        # Editar: muda a empresa do trabalho ja existente (menu).
+        self.btn_editar = self._botao_icone(
+            linha, "pencil-square", self._menu_editar,
+            "Editar Trabalho — muda a empresa, o período (visualização) e o "
+            "nome do trabalho escolhido",
+            habilitavel=True,
+        )
+        self.btn_editar.grid(row=0, column=6, padx=(6, 0))
 
         self.info = tb.Label(trab, text="", style="Dica.TLabel",
                              bootstyle="secondary", wraplength=820)
@@ -1325,82 +1384,48 @@ class Painel:
             lbl.grid(row=0, column=i, padx=(0, 6))
             self._badges[chave] = lbl
 
-        # --- Acoes principais ---
-        # Duas linhas: a primeira com as acoes do trabalho e a segunda com as
-        # opcoes. Antes tudo ficava numa linha so e os botoes estouravam a
-        # largura da janela (o "Parar" ficava cortado).
+        # --- Acoes do trabalho selecionado ---
+        # As acoes ficam na linha do seletor (acima). Aqui so as opcoes.
         acoes = tb.Frame(trab)
         acoes.grid(row=5, column=0, sticky="ew")
-        acoes.columnconfigure(3, weight=1)
-        self.btn_continuar = tb.Button(
-            acoes, text="Continuar Trabalho", command=self._continuar,
-            bootstyle="success", width=20,
-        )
-        self.btn_continuar.grid(row=0, column=0, sticky="w")
-        self.btn_retentar = tb.Button(
-            acoes, text="Retentar Falhas", command=self._retentar_falhas,
-            bootstyle="warning-outline",
-        )
-        self.btn_retentar.grid(row=0, column=1, sticky="w", padx=(8, 0))
-        self.btn_reconferir = tb.Button(
-            acoes, text="Reconferir Dias",
-            command=self._reconferir_dias,
-            bootstyle="info-outline",
-        )
-        self.btn_reconferir.grid(row=0, column=2, sticky="w", padx=(8, 0))
-
+        acoes.columnconfigure(1, weight=1)
         chk_validar = tb.Checkbutton(
             acoes, text="Validar antes de continuar", variable=self.validar_var,
         )
-        chk_validar.grid(row=1, column=0, sticky="w", pady=(8, 0))
+        chk_validar.grid(row=0, column=0, sticky="w", pady=(8, 0))
         chk_foco = tb.Checkbutton(
             acoes, text="Manter painel em foco", variable=self.foco_var,
         )
-        chk_foco.grid(row=1, column=1, sticky="w", padx=(14, 0), pady=(8, 0))
+        chk_foco.grid(row=0, column=1, sticky="w", padx=(14, 0), pady=(8, 0))
 
         # "Parar / Abortar" ja existia como self.parar: so trocou o visual.
         self.btn_parar = tb.Button(
             acoes, text="Parar / Abortar", command=self.parar, state="disabled",
             bootstyle="danger",
         )
-        self.btn_parar.grid(row=1, column=3, sticky="e", pady=(8, 0))
+        self.btn_parar.grid(row=0, column=2, sticky="e", pady=(8, 0))
 
-        for campo in (e_de, e_ate, chk_novo, self.combo, chk_validar, chk_foco,
-                      chk_modo, spin_aviso):
+        for campo in (e_de, e_ate, self.combo, chk_validar, chk_foco):
             self._travar(campo)
         for botao in (self.btn_periodo, b_atualizar, b_exportar,
                       self.btn_continuar, self.btn_retentar,
                       self.btn_reconferir):
             self._ocultar(botao)
 
-        self._tip(self.combo, "Trabalho = um JSON por instância + período. "
-                              "Escolha qual continuar.")
-        self._tip(b_exportar, "Gera o CSV mensal do trabalho escolhido, sem abrir o ERP.")
-        self._tip(
-            chk_modo,
-            "Modo trabalho: o robô só pede o mouse/teclado quando vai preparar "
-            "os dias. Antes, aparece um aviso com contagem regressiva e botão "
-            "Prorrogar. Enquanto o ERP só está salvando, o computador é seu.",
-        )
+        self._tip(self.combo, "Trabalho = um JSON por instância + empresa + "
+                              "período. Escolha qual continuar.")
         self._tip(
             self.btn_continuar,
             "Processa os próximos dias PENDENTE/FALHA do trabalho escolhido, "
             "respeitando o lote. Antes, confere os dias já OK contra os XMLs; "
-            "se faltar arquivo, a rodada para.",
+            "se faltar arquivo, a rodada para. Fica indisponível enquanto não "
+            "houver um trabalho selecionado.",
         )
         self._tip(
-            self.btn_retentar,
-            "Processa SOMENTE os dias em FALHA do trabalho escolhido. "
-            "Use quando o download anterior terminou com falhas: elas voltam "
-            "para a fila e são refeitas no ERP. Não valida o acervo antes.",
-        )
-        self._tip(
-            self.btn_reconferir,
-            "Reconfere no ERP os dias SEM REGISTROS e os dias em FALHA que "
-            "têm prova de registros (XML no acervo, manifesto ou staging). "
-            "Mostra a lista com o motivo de cada dia antes de começar; se "
-            "confirmar, pesquisa esses dias de novo e baixa o que tiver. "
-            "Nada é apagado e os dias já OK não são tocados.",
+            self.btn_periodo,
+            "Cria SEMPRE um trabalho novo (um JSON novo) para o período "
+            "informado, com a instância e a empresa escolhidas. Não continua "
+            "nenhum trabalho existente — para isso, use \"Continuar\".",
         )
         self._tip(
             chk_validar,
@@ -1413,7 +1438,6 @@ class Painel:
             "Traz o painel para a frente enquanto o ERP está salvando. "
             "Desligado no modo trabalho (o computador fica com você).",
         )
-        self._tip(spin_aviso, "Quanto tempo o aviso conta antes de o robô começar.")
         self._tip(
             self.btn_parar,
             "Encerra o processo. O save em andamento no ERP pode continuar; "
@@ -1422,11 +1446,6 @@ class Painel:
         self._tip(e_de, "Data inicial. Digite 01/01/2021, 01-01-2021, "
                         "01012021 ou clique no ▦ para o calendário.")
         self._tip(e_ate, "Data final. Aceita os mesmos formatos da data inicial.")
-        self._tip(
-            chk_novo,
-            "Cria um JSON novo para o período, mesmo que já exista um. "
-            "Com uma instância diferente, o nome do JSON também muda.",
-        )
         self._tip(
             self.btn_periodo,
             "Cria um trabalho novo para o período ou continua o existente. "
@@ -1486,8 +1505,34 @@ class Painel:
         b_pasta_inst.grid(row=1, column=4, sticky="ew", padx=(8, 0),
                           pady=(8, 0))
 
+        # Tempo do aviso do modo trabalho (o toggle fica no topo da janela).
+        aviso_lf = tb.Frame(cfg)
+        aviso_lf.grid(row=2, column=0, columnspan=5, sticky="w", pady=(8, 0))
+        tb.Label(aviso_lf, text="Modo trabalho — aviso antes de usar o PC:").pack(
+            side="left"
+        )
+        spin_aviso = tb.Spinbox(
+            aviso_lf, from_=1, to=30, width=4, textvariable=self.aviso_var,
+        )
+        spin_aviso.pack(side="left", padx=(6, 4))
+        tb.Label(aviso_lf, text="minuto(s)", bootstyle="secondary").pack(
+            side="left"
+        )
+        tb.Label(
+            aviso_lf,
+            text="  ·  o aviso tem “Prorrogar” para você ganhar mais tempo",
+            bootstyle="secondary", style="Dica.TLabel",
+        ).pack(side="left")
+        self.aviso_var.trace_add(
+            "write", lambda *_: self._aplicar_estado_modo(salvar=True)
+        )
+        self._travar(spin_aviso)
+        self._tip(
+            spin_aviso, "Quanto tempo o aviso conta antes de o robô começar."
+        )
+
         acoes_cfg = tb.Frame(cfg)
-        acoes_cfg.grid(row=2, column=0, columnspan=5, sticky="ew", pady=(8, 0))
+        acoes_cfg.grid(row=3, column=0, columnspan=5, sticky="ew", pady=(8, 0))
         acoes_cfg.columnconfigure(1, weight=1)
         b_salvar = tb.Button(
             acoes_cfg, text="Salvar Configuração", command=self._salvar_cfg_click,
@@ -1737,7 +1782,7 @@ class Painel:
         if badge is None:
             return
         texto = " ".join((self.status_var.get() or "Pronto.").split())
-        limite = 60
+        limite = 44
         curto = texto if len(texto) <= limite else texto[:limite - 1].rstrip() + "…"
         self.status_curto_var.set(curto or "Pronto.")
         nl = bx.norm_text(texto)
@@ -1942,28 +1987,308 @@ class Painel:
             self._atualizar_pasta_resumo()
         self.status_var.set(f"Instância: {base}")
 
+    # ---- empresa --------------------------------------------------------
+    def _empresa_atual(self) -> Optional[bx.Empresa]:
+        """Empresa escolhida no seletor de trabalho (None = todas).
+
+        Passou a ser o MESMO combo do "Criar Novo Trabalho": antes havia outro
+        no topo da janela, o que era redundante. Quem manda no download e a
+        empresa gravada no trabalho (ou, ao criar um novo, o combo do bloco).
+        """
+        return self._empresa_do_novo()
+
+    def _preencher_combo_empresas(self) -> None:
+        """Atualiza a lista de empresas (unico combo, do novo trabalho)."""
+        self._preencher_combo_novo()
+
+    def _atualizar_dica_empresa(self) -> None:
+        self._atualizar_dica_novo()
+
+    def _empresa_escolhida(self) -> None:
+        self._empresa_novo_escolhida()
+
+    # ---- empresa do NOVO trabalho ---------------------------------------
+    def _empresa_do_novo(self) -> Optional[bx.Empresa]:
+        """Empresa escolhida no bloco "Criar Novo Trabalho" (None = todas)."""
+        rotulo = self.empresa_novo_var.get().strip()
+        if not rotulo or bx.norm_text(rotulo).startswith("todas"):
+            return None
+        for emp in self.empresas:
+            if emp.rotulo == rotulo:
+                return emp
+        return bx.Empresa.de_codigo(rotulo.split(" - ")[0])
+
+    def _preencher_combo_novo(self) -> None:
+        """Mantem o combo de empresa do novo trabalho com a lista atual."""
+        valores = ["Todas as empresas"] + [e.rotulo for e in self.empresas]
+        # Preserva uma escolha que nao esteja mais na lista (config antigo).
+        atual = self.empresa_novo_var.get().strip()
+        if atual and atual not in valores:
+            self.empresa_novo_var.set("Todas as empresas")
+        try:
+            self.combo_emp_novo.configure(values=valores, state="readonly")
+        except Exception:
+            return
+        if not atual:
+            self.empresa_novo_var.set("Todas as empresas")
+        self._atualizar_dica_novo()
+
+    def _atualizar_dica_novo(self) -> None:
+        emp = self._empresa_do_novo()
+        try:
+            if emp is None:
+                self.empresa_novo_dica_var.set("todas as empresas da instância")
+            elif emp.cnpj:
+                self.empresa_novo_dica_var.set(f"CNPJ {emp.cnpj}")
+            else:
+                self.empresa_novo_dica_var.set("")
+        except Exception:
+            pass
+
+    def _empresa_novo_escolhida(self) -> None:
+        self._atualizar_dica_novo()
+
+    def _selecionar_empresa_novo(self, codigo: str) -> None:
+        """Coloca uma empresa (codigo) no combo do novo trabalho."""
+        if not codigo:
+            self.empresa_novo_var.set("Todas as empresas")
+            self._atualizar_dica_novo()
+            return
+        for emp in self.empresas:
+            if emp.codigo == codigo:
+                self.empresa_novo_var.set(emp.rotulo)
+                self._atualizar_dica_novo()
+                return
+        rotulo = bx.Empresa.de_codigo(codigo).rotulo
+        valores = list(self.combo_emp_novo.cget("values") or ())
+        if rotulo not in valores:
+            valores.append(rotulo)
+            try:
+                self.combo_emp_novo.configure(values=valores)
+            except Exception:
+                pass
+        self.empresa_novo_var.set(rotulo)
+        self._atualizar_dica_novo()
+
+    def _identificar_empresas(self) -> None:
+        """Le a lista de empresas do ERP (roda em segundo plano).
+
+        A automacao precisa do ERP em primeiro plano, entao avisa antes e
+        devolve o resultado para a thread da interface.
+        """
+        if self._emp_identificando:
+            messagebox.showinfo(
+                "Empresas", "Já estou lendo a lista de empresas; aguarde."
+            )
+            return
+        if self.proc is not None and self.proc.poll() is None:
+            messagebox.showinfo(
+                "Empresas", "Há um processamento em andamento. Aguarde terminar."
+            )
+            return
+        if not messagebox.askyesno(
+            "Identificar empresas",
+            "Vou abrir a tela do Processamento no ERP e ler a lista de "
+            "empresas desta instância.\n\n"
+            "• o ERP precisa estar aberto e logado;\n"
+            "• não use o mouse/teclado durante a leitura (alguns segundos).\n\n"
+            "Continuar?",
+        ):
+            return
+        self._emp_identificando = True
+        self.status_var.set("Lendo as empresas no ERP...")
+        try:
+            self.b_empresas.configure(state="disabled")
+        except Exception:
+            pass
+        base = self._base_atual() or self.cfg.base
+
+        def trabalho() -> None:
+            achadas: list[dict] = []
+            aviso = ""
+            try:
+                import json as _json
+                import subprocess as _sp
+                args = ["--listar-empresas", "--base", base]
+                env = os.environ.copy()
+                env["PYTHONUTF8"] = "1"
+                env["PYTHONIOENCODING"] = "utf-8"
+                flags = _sp.CREATE_NO_WINDOW if os.name == "nt" else 0
+                if getattr(sys, "frozen", False):
+                    cmd = [sys.executable, *args]
+                else:
+                    cmd = [sys.executable, "-u", str(APP_DIR / "baixar_xml.py"), *args]
+                r = _sp.run(
+                    cmd, cwd=str(APP_DIR), capture_output=True, text=True,
+                    encoding="utf-8", errors="replace", timeout=300,
+                    creationflags=flags, env=env,
+                )
+                saida = (r.stdout or "") + (r.stderr or "")
+                for linha in saida.splitlines():
+                    if linha.startswith("EMPRESAS_JSON:"):
+                        dados = _json.loads(linha[len("EMPRESAS_JSON:"):])
+                        achadas = dados.get("empresas") or []
+                        aviso = str(dados.get("aviso") or "")
+                        break
+                else:
+                    aviso = self._mensagem_falha_lista(saida, r.returncode)
+            except Exception as exc:
+                aviso = str(exc)
+            self.raiz.after(
+                0, lambda: self._fim_identificar_empresas(achadas, aviso)
+            )
+
+        threading.Thread(target=trabalho, daemon=True).start()
+
+    @staticmethod
+    def _mensagem_falha_lista(saida: str, codigo: int) -> str:
+        """Traduz a falha do CLI em um recado util para o operador."""
+        texto = " ".join((saida or "").split())
+        if "Nao encontrei a janela do ERP" in texto or "nao encontrei a janela" in texto.lower():
+            return (
+                "O ERP não está aberto.\n\nAbra o BackOffice da instância, "
+                "faça login e tente de novo."
+            )
+        if "administrador" in texto.lower() or codigo == 2 and not texto:
+            return (
+                "Não consegui falar com o ERP.\n\n"
+                "Feche o painel e abra pelo painel.bat (precisa de "
+                "administrador) e confira se o ERP está aberto e logado."
+            )
+        if "campo Empresa" in texto or "Nao encontrei o campo Empresa" in texto:
+            return (
+                "Não encontrei o campo Empresa nesta tela do ERP.\n\n"
+                "Abra a tela Processamento de DF-e em Lote e tente de novo."
+            )
+        return texto[-500:] or f"O ERP não respondeu (código {codigo})."
+
+    def _fim_identificar_empresas(self, achadas, aviso: str) -> None:
+        self._emp_identificando = False
+        try:
+            self.b_empresas.configure(state="normal")
+        except Exception:
+            pass
+        # A automacao levou o ERP para a frente. Devolve o painel ao operador
+        # antes de qualquer mensagem, senao o aviso abre atras da janela do ERP.
+        self._voltar_ao_painel()
+        if aviso:
+            self.status_var.set("Não consegui ler as empresas.")
+            messagebox.showwarning("Identificar empresas", aviso)
+            return
+        if not achadas:
+            self.status_var.set("Nenhuma empresa encontrada.")
+            messagebox.showinfo(
+                "Identificar empresas",
+                "Não encontrei empresas na lista do ERP.\n\n"
+                "A tela do Processamento precisa estar aberta e logada.",
+            )
+            return
+        self.empresas = [bx.Empresa.de_dict(d) for d in achadas]
+        self._preencher_combo_empresas()
+        self._preencher_combo_novo()
+        self.status_var.set(f"{len(self.empresas)} empresa(s) encontrada(s).")
+        self._salvar_empresas()
+
+    def _voltar_ao_painel(self) -> None:
+        """Traz o painel de volta ao primeiro plano e para a frente.
+
+        Usado depois de qualquer automacao no ERP (identificar empresas,
+        conferencias): sem isso o operador fica olhando para a janela do ERP e
+        as mensagens do painel aparecem atras dela.
+        """
+        try:
+            self.raiz.deiconify()
+        except Exception:
+            pass
+        try:
+            self.raiz.lift()
+        except Exception:
+            pass
+        root = 0
+        try:
+            u = ctypes.windll.user32
+            u.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            u.GetAncestor.restype = ctypes.c_void_p
+            root = int(u.GetAncestor(ctypes.c_void_p(self.raiz.winfo_id()), 2) or 0)
+        except Exception:
+            root = 0
+        try:
+            if root:
+                # Mesmo caminho que o robo usa para o ERP (SetForegroundWindow
+                # com os ajustes de janela em primeiro plano).
+                try:
+                    bx.ERP._config_api()
+                except Exception:
+                    pass
+                bx.ERP.trazer_para_frente(root)
+        except Exception:
+            pass
+        try:
+            self.raiz.focus_force()
+            self.raiz.attributes("-topmost", True)
+            # Solta o "sempre na frente" logo depois: senao o painel ficaria
+            # cobrindo o ERP durante a automacao.
+            self.raiz.after(1200, lambda: self._soltar_topo())
+        except Exception:
+            pass
+        self._ultimo_foco = time.monotonic()
+
+    def _soltar_topo(self) -> None:
+        try:
+            self.raiz.attributes("-topmost", False)
+        except Exception:
+            pass
+
+    def _salvar_empresas(self) -> None:
+        """Grava a lista e a escolha no config.json (sem tocar no resto)."""
+        try:
+            cfg = bx.Config.load()
+            cfg.empresa = (self._empresa_atual().codigo
+                           if self._empresa_atual() is not None else "")
+            cfg.empresas = [e.como_dict() for e in self.empresas]
+            cfg.save()
+            self.cfg = cfg
+        except Exception:
+            pass
+
+    def _sincronizar_empresa_do_trabalho(self, t) -> None:
+        """Ajusta o combo para a empresa gravada no trabalho escolhido.
+
+        Trabalhos antigos nao tem `empresa`: nesse caso o combo vai para
+        "Todas as empresas", que e o que eles realmente baixaram.
+        """
+        if t is None:
+            return
+        codigo = bx.Empresa.codigo_de_slug(str(t.data.get("empresa") or ""))
+        atual = self._empresa_atual()
+        if (atual.codigo if atual else "") == codigo:
+            return
+        self._selecionar_empresa(codigo)
+
+    def _selecionar_empresa(self, codigo: str) -> None:
+        """Coloca o codigo no seletor de empresa (combo do novo trabalho)."""
+        self._selecionar_empresa_novo(codigo)
+
     def _dica_data(self) -> None:
-        """Mostra no rodape do periodo as datas ja interpretadas."""
+        """Mostra no rodape do periodo SO a contagem de dias.
+
+        As datas ja estao nos campos ao lado ("De"/"Até"): repetir aqui era
+        redundante. Esta linha serve para o operador ver na hora quantos dias
+        o periodo tem (e se ele esta invertido).
+        """
         try:
             ini = bx.normalizar_data(self.de_var.get())
             fim = bx.normalizar_data(self.ate_var.get())
         except Exception:
             return
-        if ini is None and fim is None:
+        if ini is None or fim is None:
             self.data_dica_var.set("")
             return
-        partes = []
-        if ini is not None:
-            partes.append(f"De {bx.fmt_date(ini)}")
-        if fim is not None:
-            partes.append(f"Até {bx.fmt_date(fim)}")
-        if ini is not None and fim is not None:
-            dias = (fim - ini).days + 1
-            if dias > 0:
-                partes.append(f"{dias} dia(s)")
-            else:
-                partes.append("período invertido")
-        self.data_dica_var.set("  ·  ".join(partes))
+        dias = (fim - ini).days + 1
+        if dias <= 0:
+            self.data_dica_var.set("período invertido (o fim é antes do início)")
+            return
+        self.data_dica_var.set(f"{dias} dia(s)")
 
     def _salvar_cfg(self) -> bool:
         try:
@@ -2018,6 +2343,10 @@ class Painel:
         # para o config.json: assim todas as instalacoes usam a mesma fonte.
         cfg.atualizacao_auto = bool(self.atu_auto_var.get())
         cfg.atualizacao_canal = self.atu_canal_var.get().strip() or "estavel"
+        # Empresa/filial escolhida (vazio = todas as da instancia).
+        emp = self._empresa_atual()
+        cfg.empresa = emp.codigo if emp is not None else ""
+        cfg.empresas = [e.como_dict() for e in self.empresas]
         try:
             cfg.save()
         except Exception as exc:
@@ -2033,31 +2362,54 @@ class Painel:
         if self._salvar_cfg():
             self._atualizar_dica()
 
+    def _icone_modo(self, ligado: bool):
+        """Icone do modo trabalho (boneco na mesa), na cor do estado."""
+        try:
+            if tb is None:
+                return None
+            return tb.Icon(
+                "person-workspace", size=22,
+                color="info" if ligado else "secondary",
+            )
+        except Exception:
+            return None
+
     def _alternar_modo_trabalho(self, salvar: bool = True) -> None:
-        """Liga/desliga o modo trabalho e explica o estado atual na tela."""
+        """Liga/desliga o modo trabalho ao clicar no icone do topo."""
+        ligado = not bool(self.modo_trabalho_var.get())
+        self.modo_trabalho_var.set(ligado)
+        self._aplicar_estado_modo(salvar=salvar)
+
+    def _aplicar_estado_modo(self, salvar: bool = True) -> None:
+        """Reflete o estado atual do modo trabalho na tela e no config."""
         ligado = bool(self.modo_trabalho_var.get())
         try:
             minutos = max(1, min(30, int(self.aviso_var.get())))
         except Exception:
             minutos = 1
             self.aviso_var.set(1)
-        if ligado:
-            self.lbl_modo.configure(
-                text=(
-                    f"LIGADO — o robô só assume o PC quando vai preparar dias. "
-                    f"Aviso de {minutos} min com Prorrogar. Enquanto o ERP "
-                    "salva, você usa o computador."
-                ),
-                bootstyle="success",
+        # Icone na cor do estado + dica dizendo o que o proximo clique faz.
+        try:
+            self.b_modo.configure(image=self._icone_modo(ligado))
+        except Exception:
+            pass
+        estado = "LIGADO" if ligado else "desligado"
+        acao = "Clique para desligar" if ligado else "Clique para ligar"
+        try:
+            self.b_modo.tip_texto = (
+                f"Modo trabalho: {estado}. {acao}.\n\n"
+                "Ligado: o robô só pede o mouse/teclado quando vai preparar "
+                f"os dias. Antes, aparece um aviso de {minutos} minuto(s) com "
+                "contagem regressiva e botão Prorrogar. Enquanto o ERP só está "
+                "salvando, o computador é seu.\n\n"
+                "Desligado: o robô assume o mouse/teclado direto.\n\n"
+                "O tempo do aviso fica em Configurações e Ferramentas."
             )
-        else:
-            self.lbl_modo.configure(
-                text=(
-                    "desligado — o robô assume o mouse/teclado direto "
-                    "(comportamento antigo)."
-                ),
-                bootstyle="secondary",
-            )
+        except Exception:
+            pass
+        # O status do modo trabalho NAO usa o badge: o proprio icone (azul/cinza)
+        # e a dica ja mostram o estado. Mexer no badge apagaria o ultimo estado
+        # da execucao e poluiria o cabecalho.
         # No modo trabalho o painel nao fica roubando o foco: o operador esta
         # usando o PC. A caixa "Manter painel em foco" deixa de fazer sentido.
         try:
@@ -2082,12 +2434,10 @@ class Painel:
             pass
 
     def _estilo_modo(self) -> None:
-        """Deixa o aviso visual do modo trabalho coerente com o estado."""
+        """Mantem o icone do modo trabalho coerente com o estado."""
         ligado = bool(self.modo_trabalho_var.get())
         try:
-            self.modo_lf.configure(
-                bootstyle="warning" if ligado else "secondary"
-            )
+            self.b_modo.configure(image=self._icone_modo(ligado))
         except Exception:
             pass
 
@@ -2103,13 +2453,34 @@ class Painel:
             messagebox.showerror("Config", f"Não consegui abrir o config.json:\n{exc}")
 
     # ---- trabalhos ------------------------------------------------------
+    @staticmethod
+    def _nome_trabalho(t) -> str:
+        """Nome do trabalho para a tela: sem a extensao .work.
+
+        A extensao e detalhe de arquivo; o operador so precisa identificar o
+        trabalho (instancia, empresa e periodo).
+        """
+        try:
+            nome = t.json_path.name
+        except Exception:
+            return "?"
+        if nome.lower().endswith(bx.Trabalho.EXTENSAO):
+            return nome[: -len(bx.Trabalho.EXTENSAO)]
+        return nome
+
+    def _trabalho_por_nome(self, nome: str):
+        for t in self.trabalhos:
+            if self._nome_trabalho(t) == nome:
+                return t
+        return None
+
     def _refresh_trabalhos(self) -> None:
         try:
             self.trabalhos = bx.Trabalho.listar()
         except Exception as exc:
             self.trabalhos = []
             self.status_var.set(f"Não consegui listar trabalhos: {exc}")
-        nomes = [t.json_path.name for t in self.trabalhos]
+        nomes = [self._nome_trabalho(t) for t in self.trabalhos]
         self.combo["values"] = nomes
         if nomes:
             atual = self.trabalho_var.get()
@@ -2120,27 +2491,74 @@ class Painel:
             self.trabalho_var.set("")
             self.info.configure(text="Nenhum trabalho em trabalhos/.")
             self._progresso_vazio()
+        self._habilitar_acoes_trabalho()
+
+    def _botao_icone(self, pai, icone: str, comando, dica: str,
+                     habilitavel: bool = False):
+        """Botao so com icone (sem texto), com dica ao passar o mouse.
+
+        `habilitavel=True` cria o botao ja desabilitado: sao as acoes que
+        dependem de um trabalho selecionado (Retentar/Reconferir).
+        """
+        imagem = None
+        try:
+            if tb is not None:
+                imagem = tb.Icon(icone, size=15)
+        except Exception:
+            imagem = None
+        botao = tb.Button(
+            pai, image=imagem, text="" if imagem else "…",
+            bootstyle="secondary-outline", padding=(8, 4),
+            command=comando,
+            state="disabled" if habilitavel else "normal",
+        )
+        if dica:
+            self._tip(botao, dica)
+        return botao
+
+    def _habilitar_acoes_trabalho(self) -> None:
+        """So deixa Continuar/Retentar/Reconferir ativos com trabalho escolhido.
+
+        Sem trabalho selecionado nao ha o que continuar: os botoes ficam
+        desabilitados (e o tooltip explica), em vez de darem erro ao clicar.
+        """
+        tem = self._trabalho_atual() is not None and not self._executando
+        for botao, estilo_ativo, estilo_inativo in (
+            (self.btn_continuar, "success", "success"),
+            (self.btn_retentar, "warning-outline", "secondary-outline"),
+            (self.btn_reconferir, "info-outline", "secondary-outline"),
+            (self.btn_editar, "secondary-outline", "secondary-outline"),
+        ):
+            try:
+                botao.configure(
+                    state="normal" if tem else "disabled",
+                    bootstyle=estilo_ativo if tem else estilo_inativo,
+                )
+            except Exception:
+                try:
+                    botao.configure(state="normal" if tem else "disabled")
+                except Exception:
+                    pass
 
     def _trabalho_atual(self):
-        nome = self.trabalho_var.get()
-        for t in self.trabalhos:
-            if t.json_path.name == nome:
-                return t
-        return None
+        return self._trabalho_por_nome(self.trabalho_var.get())
 
     def _mostrar_trabalho(self) -> None:
         t = self._trabalho_atual()
         if t is None:
             self.info.configure(text="")
             self._progresso_vazio()
+            self._habilitar_acoes_trabalho()
             return
         base = str(t.data.get("base") or "?")
+        empresa_t = str(t.data.get("empresa_nome") or t.data.get("empresa") or "")
         c = t.contagem()
         total = sum(c.values())
+        texto_emp = f"  ·  Empresa: {empresa_t}" if empresa_t else "  ·  todas as empresas"
         self.info.configure(
             text=(
-                f"Instância: {base}  ·  {bx.fmt_date(t.inicio())} a "
-                f"{bx.fmt_date(t.fim())}  ·  {t.json_path.name}"
+                f"Instância: {base}{texto_emp}  ·  {bx.fmt_date(t.inicio())} a "
+                f"{bx.fmt_date(t.fim())}"
             )
         )
         # Barra e badges saem da MESMA contagem usada no texto acima.
@@ -2244,6 +2662,12 @@ class Painel:
         # dela some. Sem isso, com o layout em grid, ele nunca aparecia.
         self._posicionar_parar(rodando)
         self._restaurar_ordem()
+        # Fora da execucao, Continuar/Retentar/Reconferir dependem de haver
+        # trabalho selecionado (e nao somente do estado global anterior).
+        try:
+            self._habilitar_acoes_trabalho()
+        except Exception:
+            pass
 
     def _rodar(self, args: list[str], rotulo: str) -> None:
         if self.proc is not None and self.proc.poll() is None:
@@ -2251,6 +2675,12 @@ class Painel:
             return
         if not self._salvar_cfg():
             return
+        # Leva a empresa escolhida para o processo (o config.json pode ter sido
+        # salvo por outro painel no meio do caminho).
+        emp = self._empresa_atual()
+        codigo = emp.codigo if emp is not None else ""
+        if "--empresa" not in args:
+            args = [*args, "--empresa", codigo]
         if os.name == "nt" and not ctypes.windll.shell32.IsUserAnAdmin():
             messagebox.showwarning(
                 "Permissão",
@@ -2674,10 +3104,12 @@ class Painel:
     def _confirmar_inicio(self, titulo: str, detalhes: str) -> bool:
         abas = max(1, int(self.abas_var.get()))
         lote = max(0, int(self.lote_var.get()))
+        emp = self._empresa_atual()
         msg = (
             f"{DESCRICAO}\n\n"
             f"{detalhes}\n\n"
             f"Instância: {self.base_var.get().strip() or '?'}\n"
+            f"Empresa: {emp.rotulo if emp is not None else 'todas'}\n"
             f"Abas: {abas} | Lote: {lote or 'todos'}\n"
             f"Baixar em: {self.bloco_var.get()}\n"
             f"Log detalhado: {'sim' if self.log_detalhado_var.get() else 'não'}\n"
@@ -2717,6 +3149,7 @@ class Painel:
             self.base_var.set(base_trab)
             self._instancia_ultima = base_trab
             self.status_var.set(f"Usando a instância do trabalho: {base_trab}")
+        self._sincronizar_empresa_do_trabalho(t)
         lote = max(0, int(self.lote_var.get()))
         pend = t.pendentes()
         prox = bx.fmt_date(pend[0]) if pend else "-"
@@ -2729,7 +3162,7 @@ class Painel:
         else:
             faixa = "nenhum"
         detalhes = (
-            f"Vai continuar o trabalho:\n{t.json_path.name}\n"
+            f"Vai continuar o trabalho:\n{self._nome_trabalho(t)}\n"
             f"Pendentes: {len(pend)} | próximo: {prox}\n"
             f"Esta rodada: {faixa}.\n"
             f"Validação antes de continuar: "
@@ -2743,7 +3176,7 @@ class Painel:
             args.append("--sem-conferir")
         self._rodar(
             args,
-            f"continuar {t.json_path.name} ({lote or 'todos'})",
+            f"continuar {self._nome_trabalho(t)} ({lote or 'todos'})",
         )
 
     def _retentar_falhas(self) -> None:
@@ -2757,6 +3190,7 @@ class Painel:
             self.base_var.set(base_trab)
             self._instancia_ultima = base_trab
             self.status_var.set(f"Usando a instância do trabalho: {base_trab}")
+        self._sincronizar_empresa_do_trabalho(t)
         falhas = t.falhas()
         if not falhas:
             messagebox.showinfo(
@@ -2773,7 +3207,7 @@ class Painel:
             faixa += f"... (+{len(selecionados) - 6})"
         detalhes = (
             f"Vai RETENTAR somente os dias em FALHA do trabalho:\n"
-            f"{t.json_path.name}\n"
+            f"{self._nome_trabalho(t)}\n"
             f"Falhas no trabalho: {len(falhas)}\n"
             f"Esta rodada: {len(selecionados)} dia(s) — {faixa}.\n"
             "Cada dia é refeito por inteiro no ERP (pesquisar, marcar e salvar).\n"
@@ -2785,7 +3219,7 @@ class Painel:
                 "--limite", str(lote)]
         self._rodar(
             args,
-            f"retentar falhas {t.json_path.name} ({lote or 'todas'})",
+            f"retentar falhas {self._nome_trabalho(t)} ({lote or 'todas'})",
         )
 
     def _reconferir_dias(self) -> None:
@@ -2812,6 +3246,7 @@ class Painel:
             self.base_var.set(base_trab)
             self._instancia_ultima = base_trab
             self.status_var.set(f"Usando a instância do trabalho: {base_trab}")
+        self._sincronizar_empresa_do_trabalho(t)
         self._reconf_verificando = True
         self.status_var.set(
             "Procurando dias para reconferir (lendo o acervo)..."
@@ -2865,7 +3300,7 @@ class Painel:
             linhas.append(f"... e mais {len(selecionados) - 20} dia(s)")
         detalhes = (
             f"Reconferir no ERP {len(selecionados)} dia(s) do trabalho:\n"
-            f"{t.json_path.name}\n\n"
+            f"{self._nome_trabalho(t)}\n\n"
             f"Sem registros: {plano.sem_registros}  ·  "
             f"Falhas com prova: {plano.falhas}  ·  "
             f"Suspeitos (XML já existe): {plano.suspeitos}\n\n"
@@ -2881,7 +3316,7 @@ class Painel:
             args += ["--limite", str(lote)]
         self._rodar(
             args,
-            f"reconferir {len(selecionados)} dia(s) de {t.json_path.name}",
+            f"reconferir {len(selecionados)} dia(s) de {self._nome_trabalho(t)}",
         )
 
     def _contar_acervo(self) -> None:
@@ -2892,7 +3327,7 @@ class Painel:
         if not messagebox.askyesno(
             "Contar acervo",
             "Vou contar os XMLs da pasta pela data de emissão e comparar com "
-            f"os registros do trabalho:\n{t.json_path.name}\n\n"
+            f"os registros do trabalho:\n{self._nome_trabalho(t)}\n\n"
             "É somente leitura (não altera nada). Em acervo grande pode "
             "demorar.\n\nContinuar?",
         ):
@@ -2936,7 +3371,7 @@ class Painel:
             "Vou pesquisar o período dia a dia no ERP e anotar quantos "
             "registros o sistema informa em cada dia "
             "(marcar/desmarcar, sem salvar nada).\n\n"
-            f"Trabalho: {t.json_path.name}\n"
+            f"Trabalho: {self._nome_trabalho(t)}\n"
             f"Dias desta rodada: {lote or 'todos os do período'}\n\n"
             "O ERP precisa estar aberto e logado. Continuar?",
         ):
@@ -2988,29 +3423,26 @@ class Painel:
         self.de_var.set(de)
         self.ate_var.set(ate)
         lote = max(0, int(self.lote_var.get()))
-        novo = self.novo_var.get()
+        # Empresa do bloco "Criar Novo Trabalho" (nao a do topo).
+        emp = self._empresa_do_novo()
         detalhes = (
             f"Instância: {self.base_var.get().strip() or '?'}\n"
-            f"Período: {de} a {ate}\n"
+            f"Empresa: {emp.rotulo if emp is not None else 'todas'}\n"
+            f"Período: {de} a {ate}\n\n"
+            "Vai criar um NOVO trabalho (um arquivo novo) para esse período, "
+            "mesmo que já exista outro igual. Todas as datas começam como "
+            "PENDENTE.\n"
+            "Para retomar um trabalho já existente, use \"Continuar\" no bloco "
+            "de baixo."
         )
-        if novo:
-            detalhes += (
-                "Vai criar um NOVO trabalho JSON para esse período "
-                "(mesmo que já exista um).\n"
-            )
-        else:
-            detalhes += (
-                "Se já existir um trabalho dessa instância/período, ele será "
-                "CONTINUADO.\n"
-            )
-        if not self._confirmar_inicio("Criar/continuar período", detalhes):
+        if not self._confirmar_inicio("Criar novo trabalho", detalhes):
             return
-        args = ["--de", de, "--ate", ate, "--limite", str(lote)]
-        if novo:
-            args.append("--novo-trabalho")
+        args = ["--de", de, "--ate", ate, "--limite", str(lote),
+                "--novo-trabalho", "--empresa",
+                emp.codigo if emp is not None else ""]
         if not self.validar_var.get():
             args.append("--sem-conferir")
-        self._rodar(args, f"período {de} a {ate} ({lote or 'todos'})")
+        self._rodar(args, f"novo trabalho {de} a {ate} ({lote or 'todos'})")
 
     def _testar(self) -> None:
         texto = self.teste_var.get().strip()
@@ -3038,6 +3470,239 @@ class Painel:
         t = self._trabalho_atual()
         alvo = str(t.json_path) if t is not None else "ultimo"
         self._rodar(["--exportar", alvo], "exportar mensais")
+
+    # ---- editar trabalho ------------------------------------------------
+    def _menu_editar(self) -> None:
+        """Menu do botao "Editar": o que da para alterar no trabalho aberto."""
+        t = self._trabalho_atual()
+        if t is None:
+            messagebox.showinfo("Editar trabalho", "Escolha um trabalho na lista.")
+            return
+        menu = tk.Menu(self.raiz, tearoff=0)
+        menu.add_command(
+            label="Empresa do trabalho…", command=self._editar_empresa,
+        )
+        menu.add_command(
+            label="Renomear arquivo pela empresa", command=self._renomear_trabalho,
+        )
+        menu.add_separator()
+        menu.add_command(label="Ver resumo (Ajuda rápida)", command=self._resumo_trabalho)
+        try:
+            menu.tk_popup(
+                self.btn_editar.winfo_rootx(),
+                self.btn_editar.winfo_rooty() + self.btn_editar.winfo_height(),
+            )
+        finally:
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
+
+    def _editar_empresa(self) -> None:
+        """Troca a empresa do trabalho selecionado.
+
+        Serve para o caso de ter começado com "todas as empresas" e agora
+        querer continuar com uma só: o trabalho passa a apontar para ela e as
+        próximas rodadas baixam apenas essa empresa. Os dias já baixados
+        continuam como estão (nada é apagado).
+        """
+        t = self._trabalho_atual()
+        if t is None:
+            return
+        atual = str(t.data.get("empresa") or "")
+        atual_nome = str(t.data.get("empresa_nome") or "")
+        janela = tk.Toplevel(self.raiz)
+        janela.title("Editar trabalho — empresa")
+        janela.transient(self.raiz)
+        janela.resizable(False, False)
+        try:
+            janela.grab_set()
+        except Exception:
+            pass
+        corpo = tb.Frame(janela, padding=14)
+        corpo.pack(fill="both", expand=True)
+        corpo.columnconfigure(0, weight=1)
+
+        tb.Label(
+            corpo, text=self._nome_trabalho(t),
+            font=("Segoe UI", 10, "bold"),
+        ).grid(row=0, column=0, sticky="w")
+        resumo_atual = (
+            f"Empresa atual: {atual_nome or atual}" if (atual or atual_nome)
+            else "Empresa atual: todas as empresas da instância"
+        )
+        tb.Label(
+            corpo, text=resumo_atual, style="Dica.TLabel",
+            bootstyle="secondary",
+        ).grid(row=1, column=0, sticky="w", pady=(2, 10))
+
+        tb.Label(corpo, text="Nova empresa:").grid(row=2, column=0, sticky="w")
+        var = tk.StringVar()
+        # Garante a lista mais recente: se o painel foi aberto antes de existir
+        # a lista, ou se ela veio do config, recarrega do config.json agora.
+        if not self.empresas:
+            try:
+                cfg_lido = bx.Config.load()
+                self.empresas = [
+                    bx.Empresa.de_dict(d) for d in (cfg_lido.empresas or [])
+                ]
+            except Exception:
+                pass
+        valores = ["Todas as empresas"] + [e.rotulo for e in self.empresas]
+        if atual or atual_nome:
+            rot = ""
+            for e in self.empresas:
+                if e.codigo == atual:
+                    rot = e.rotulo
+                    break
+            rot = rot or (f"{atual} - {atual_nome}" if atual_nome else atual)
+            if rot not in valores:
+                valores.append(rot)
+            var.set(rot)
+        else:
+            var.set("Todas as empresas")
+        combo = tb.Combobox(
+            corpo, textvariable=var, state="readonly", width=40,
+            values=valores,
+        )
+        combo.grid(row=3, column=0, sticky="ew", pady=(4, 0))
+        dica = tk.StringVar()
+        lbl_dica = tb.Label(
+            corpo, textvariable=dica, style="Dica.TLabel",
+            bootstyle="secondary",
+        )
+        lbl_dica.grid(row=4, column=0, sticky="w", pady=(4, 0))
+        if len(valores) <= 2:
+            tb.Label(
+                corpo,
+                text=(
+                    "A lista de empresas ainda está vazia. Feche esta janela e "
+                    "clique em \"Identificar empresas\" para carregar as "
+                    "empresas desta instância."
+                ),
+                style="Dica.TLabel", bootstyle="warning", wraplength=440,
+                justify="left",
+            ).grid(row=4, column=0, sticky="w", pady=(4, 0))
+        aviso = tb.Label(
+            corpo,
+            text=(
+                "Os dias já baixados continuam como estão. As próximas rodadas "
+                "usam apenas a empresa escolhida."
+            ),
+            style="Dica.TLabel", bootstyle="info", wraplength=440,
+            justify="left",
+        )
+        aviso.grid(row=5, column=0, sticky="w", pady=(10, 0))
+
+        def _atualizar():
+            rot = var.get().strip()
+            if not rot or bx.norm_text(rot).startswith("todas"):
+                dica.set("todas as empresas da instância")
+                return
+            for e in self.empresas:
+                if e.rotulo == rot:
+                    dica.set(f"CNPJ {e.cnpj}" if e.cnpj else "")
+                    return
+            dica.set("")
+
+        combo.bind("<<ComboboxSelected>>", lambda _e: _atualizar())
+        _atualizar()
+
+        botoes = tb.Frame(corpo)
+        botoes.grid(row=6, column=0, sticky="e", pady=(14, 0))
+
+        def salvar():
+            rot = var.get().strip()
+            emp = None
+            if rot and not bx.norm_text(rot).startswith("todas"):
+                for e in self.empresas:
+                    if e.rotulo == rot:
+                        emp = e
+                        break
+                if emp is None:
+                    cod = rot.split(" - ")[0].strip()
+                    emp = bx.Empresa.de_codigo(
+                        cod, rot.split(" - ", 1)[1] if " - " in rot else ""
+                    )
+            codigo = emp.codigo if emp is not None else ""
+            nome = emp.nome if emp is not None else ""
+            if codigo == atual and nome == atual_nome:
+                janela.destroy()
+                return
+            try:
+                t.definir_empresa(codigo, nome)
+            except Exception as exc:
+                messagebox.showerror("Editar trabalho", f"Falhou:\n{exc}")
+                return
+            janela.destroy()
+            self._refresh_trabalhos()
+            self.status_var.set(
+                "Empresa do trabalho: "
+                + (f"{nome} ({codigo})" if codigo else "todas as empresas")
+            )
+            if not codigo:
+                self._selecionar_empresa("")
+            # Mantem o combo do topo coerente com o trabalho escolhido.
+            self._sincronizar_empresa_do_trabalho(t)
+
+        tb.Button(
+            botoes, text="Cancelar", bootstyle="secondary",
+            command=janela.destroy,
+        ).pack(side="right", padx=(8, 0))
+        tb.Button(
+            botoes, text="Salvar", bootstyle="primary", command=salvar,
+        ).pack(side="right")
+
+    def _renomear_trabalho(self) -> None:
+        """Renomeia o arquivo do trabalho com o nome da empresa atual."""
+        t = self._trabalho_atual()
+        if t is None:
+            return
+        nome_emp = str(t.data.get("empresa_nome") or "")
+        if not nome_emp:
+            codigo = str(t.data.get("empresa") or "")
+            nome_emp = bx.Empresa.de_codigo(codigo).nome if codigo else ""
+        if not nome_emp:
+            messagebox.showinfo(
+                "Renomear trabalho",
+                "Este trabalho é de \"todas as empresas\", então o nome do "
+                "arquivo não tem empresa.\n\n"
+                "Para continuar com uma empresa só, use "
+                "\"Empresa do trabalho…\".",
+            )
+            return
+        novo = t.renomear_para_empresa(nome_emp)
+        self._refresh_trabalhos()
+        if novo is None:
+            messagebox.showinfo(
+                "Renomear trabalho",
+                "O arquivo já está com o nome esperado, ou já existe outro "
+                "arquivo com esse nome.\n\nNada foi alterado.",
+            )
+            return
+        self.trabalho_var.set(self._nome_trabalho(t))
+        self._mostrar_trabalho()
+        self.status_var.set(f"Trabalho renomeado para {novo.name}")
+
+    def _resumo_trabalho(self) -> None:
+        t = self._trabalho_atual()
+        if t is None or not t.data:
+            return
+        empresa = str(t.data.get("empresa_nome") or t.data.get("empresa") or "")
+        edicoes = t.data.get("edicoes") or []
+        linhas = [
+            f"Arquivo: {t.json_path.name}",
+            f"Instância: {t.data.get('base') or '?'}",
+            f"Empresa: {empresa or 'todas'}",
+            f"Período: {bx.fmt_date(t.inicio())} a {bx.fmt_date(t.fim())}",
+            "",
+            t.resumo(),
+        ]
+        if edicoes:
+            linhas += ["", f"Últimas edições ({len(edicoes)}):"]
+            for item in edicoes[-5:]:
+                linhas.append(f"  {item.get('em','')} — {item.get('o_que','')}")
+        messagebox.showinfo("Trabalho", "\n".join(linhas))
 
     def _ajuda(self) -> None:
         """Janela de ajuda com o texto que antes ficava no topo."""

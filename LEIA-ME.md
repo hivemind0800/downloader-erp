@@ -111,28 +111,79 @@ acompanha o nome (`Documentos\<instância>`, ex.: `Documentos\postocasarao`) **e
 tiver escolhido outra pasta** em Configurações; depois disso, a pasta escolhida é respeitada. A
 troca de nome não move nem renomeia nenhuma pasta: o acervo que já existe continua onde está.
 
+**Empresa (filial)**: cada instância do Adaptive Business pode ter várias empresas (matriz e
+filiais), e a lista muda de instância para instância. No cabeçalho, clique em **Identificar
+empresas** — o programa abre a tela do Processamento no ERP, lê a lista do combo **Empresa** e
+devolve no combo do painel (código, nome e CNPJ). Escolha a empresa e rode normalmente;
+**"Todas as empresas"** mantém o comportamento antigo (instância inteira).
+
+- O download é feito **empresa por empresa**: trabalho, manifesto e staging ganham o sufixo do
+  código (`trabalho_postosvilar_..._emp001.json`, `postosvilar_emp001_2026-01-01.json`,
+  `_tmp_baixador\2026-01-01_emp001`). Assim a conferência e o retry não misturam acervos.
+- Ao escolher um trabalho na lista, o painel ajusta o combo para a empresa gravada nele.
+- Se o botão não achar o campo Empresa (ERP mudou a tela), ainda dá para usar o console:
+  `--listar-empresas` mostra a lista e `--empresa 001` seleciona sem o painel.
+
+**Como a lista é lida (e por que usa OCR)**: o Adaptive Business desenha a lista de empresas num
+painel WinForms que **não expõe o texto dos itens** para o UI Automation (a árvore para num
+`PaneControl` vazio — confirmado no ERP real). Por isso a leitura é feita por **captura de tela +
+OCR**, rolando a lista até o fim. Medido no ERP real:
+
+- base `postosvilar` — 4 empresas, todas lidas corretamente;
+- base `postosuniao` — **19 empresas**, todas lidas, sem duplicatas, estável em várias execuções.
+
+O OCR roda **uma vez por captura** (não uma vez por linha) e **sem abrir janela de console**
+(`CREATE_NO_WINDOW`), para não piscar telas pretas durante a leitura. As linhas do formulário que
+aparecem atrás da lista (datas, "Modelo de Doc. Fiscal"…) são descartadas por um filtro.
+
+**Selecionar a empresa** é feito clicando na linha da lista (o combo não aceita a escolha só por
+digitar o código). Isso foi validado para as empresas que cabem na primeira tela da lista; para as
+que exigem rolar, a seleção pode falhar dependendo da versão do ERP — nesse caso o painel **avisa**
+e pede para selecionar manualmente no campo Empresa, em vez de escolher a empresa errada.
+
 **Aba Execução**
 
-- **Novo Período**: de/até, **Novo trabalho (novo JSON)** e o botão em destaque
-  **Criar / Continuar Período**. Os campos de data têm **calendário** (clique no ícone de
-  calendário, ou seta para baixo) e aceitam **vários formatos digitados**: `01/01/2021`,
-  `01-01-2021`, `01.01.2021` e `01012021` (também `hoje`, `ontem`). O texto é normalizado para
-  `dd/mm/aaaa` ao sair do campo, e uma data impossível (ex.: `32/01/2021`) fica marcada em
-  vermelho.
+A tela segue a ordem "**criar novo em cima, trabalho embaixo**", com as ações do trabalho na
+mesma linha do seletor:
+
+- **Criar Novo Trabalho** (topo): de/até, **Empresa deste trabalho**, **Identificar empresas** e o
+  botão **Criar Novo Trabalho**. Este botão **sempre cria um arquivo novo** para o período (mesmo que
+  já exista outro igual) — não continua nada. Para retomar um trabalho existente, use **Continuar**
+  no bloco de baixo.
+  A **Empresa deste trabalho** é o **único** seletor de empresa do painel (antes havia outro no topo,
+  redundante). **"Todas as empresas"** equivale a **não selecionar nenhuma empresa no ERP**. O botão
+  **Identificar empresas** fica ao lado, lendo a lista direto do ERP.
+  Os campos de data têm **calendário** (clique no ícone de calendário, ou seta para baixo) e aceitam
+  **vários formatos digitados**: `01/01/2021`, `01-01-2021`, `01.01.2021` e `01012021` (também
+  `hoje`, `ontem`). O texto é normalizado para `dd/mm/aaaa` ao sair do campo, e uma data impossível
+  (ex.: `32/01/2021`) fica marcada em vermelho.
   No calendário: **clique no título** (“Março 2021”) para abrir a **lista de meses do ano** e
   pular de ano/mês rápido; **setas simples** andam um mês e **setas duplas** um ano. Clicar
   **fora** do calendário (ou `Esc`) fecha sem alterar a data.
-- **Trabalho Existente**: escolha o JSON, **Atualizar**, **Exportar Mensais** e uma linha com a
-  Instância e o período do trabalho.
+- **Trabalho**: escolha o JSON no combo e, ao lado, ficam as ações:
+  - **Continuar** (botão verde, em destaque) — retoma os dias PENDENTE/FALHA do trabalho escolhido;
+  - **↻ Atualizar** (ícone) — recarrega a lista de trabalhos;
+  - **📊 Exportar** (ícone) — gera o CSV mensal do trabalho escolhido, sem abrir o ERP;
+  - **⟳ Retentar falhas** (ícone) — refaz só os dias em **FALHA** (não toca nos pendentes e não
+    audita os OK);
+  - **🔍 Reconferir dias** (ícone) — refaz no ERP os dias marcados como **SEM REGISTROS** e os dias
+    em **FALHA** que têm prova de registros (XML no acervo, manifesto ou staging). Lista os dias com
+    o motivo de cada um antes de começar; nada é apagado.
+  - **✎ Editar** (ícone) — abre o menu do trabalho:
+    - **Empresa do trabalho…** — troca a empresa do trabalho já existente. Serve para o caso de ter
+      começado com **todas as empresas** e querer continuar com só uma: as próximas rodadas passam a
+      baixar apenas essa empresa. **Os dias já baixados não são apagados** e o histórico da edição
+      fica gravado no próprio arquivo. A lista mostra todas as empresas identificadas, mais a opção
+      **Todas as empresas** (que no ERP é o mesmo que não selecionar nenhuma);
+    - **Renomear arquivo pela empresa** — ajusta o nome do arquivo para refletir a empresa atual
+      (por exemplo, tirar de `postosvilar_2026-...` para `postosvilar_POSTO_VILAR_2026-...`);
+    - **Ver resumo** — mostra instância, empresa, período, contagem e as últimas edições.
+  - Os três primeiros botões de ação ficam **desabilitados enquanto não houver trabalho
+    selecionado** (sem trabalho não há o que continuar) e são habilitados ao escolher um JSON.
+  - Abaixo do combo ficam o resumo (Instância, Empresa, período, arquivo), a barra de progresso, os
+    badges, **Validar antes de continuar**, **Manter painel em foco** e **Parar / Abortar**.
 - **Progresso**: barra com a porcentagem concluída e badges Total, OK, Pendentes, Falhas,
   Abortados e Sem Registros — todos alimentados pela mesma contagem de `Trabalho.contagem()`.
-- **Ações**: **Continuar Trabalho**, **Retentar Falhas**, **Reconferir Dias**,
-  **Validar antes de continuar**,
-  **Manter painel em foco** e **Parar / Abortar**.
-  **Retentar Falhas** refaz só os dias em **FALHA** (não toca nos pendentes e não audita os OK).
-  **Reconferir Dias** junta os dois casos que antes eram dois botões: refaz os dias marcados como
-  **SEM REGISTROS** e os dias em **FALHA** que têm prova de registros (XML no acervo, manifesto ou
-  staging). Lista os dias com o motivo de cada um antes de começar.
 
 **Aba Configurações e Ferramentas**
 
@@ -163,26 +214,30 @@ por nível (`[OK]` verde, `[AVISO]` amarelo, `[ERRO]` vermelho) com **Limpar log
   bloqueados/ocultos: só o **Parar** continua na tela. Ao terminar, tudo volta ao normal.
 - **Manter painel em foco**: traz a janela para a frente enquanto o ERP está salvando;
   o ERP volta ao foco sozinho quando precisa clicar. Desmarque se não quiser.
-- **Modo trabalho** (bloco em destaque no topo da aba Execução): deixa você usar o computador
-  enquanto o ERP salva e avisa **1 minuto antes** de o robô precisar do mouse, com opção de
-  **Prorrogar**. Detalhes na seção [Modo trabalho](#modo-trabalho-usar-o-computador-enquanto-baixa).
+- **Modo trabalho** (ícone de boneco na mesa, no **topo da janela**, ao lado da Ajuda): clique
+  liga, clique de novo desliga. Fica **azul quando ligado** e cinza quando desligado; a dica ao
+  passar o mouse explica o estado e o que o próximo clique faz. Ligado, deixa você usar o
+  computador enquanto o ERP salva e avisa **1 minuto antes** de o robô precisar do mouse, com opção
+  de **Prorrogar**. O tempo do aviso fica em **Configurações → “Modo trabalho — aviso antes de usar
+  o PC”**. Detalhes na seção
+  [Modo trabalho](#modo-trabalho-usar-o-computador-enquanto-baixa).
 
 A planilha foi **desativada** no painel: o trabalho JSON é a fonte de verdade. Não há mais
 campo de planilha nem “Refazer planilha”.
 
-Antes de **Continuar** ou **Criar/continuar período**, o painel mostra um resumo do que vai
-fazer (instância, período, pendentes, abas, lote) e os avisos: ERP aberto/logado, não mexer no
-mouse/teclado, staging/retomada. O botão **Validar trabalho** valida somente o JSON escolhido
-antes; a continuação também valida os dias já OK se a caixa **Validar antes de continuar**
-estiver marcada. Se a validação bloquear, o painel pergunta se quer continuar **sem validar**
-naquela rodada. Cada campo e botão tem uma dica ao passar o mouse; o botão **Ajuda** mostra o
-guia completo, inclusive os parâmetros de diagnóstico e validação.
+Antes de **Continuar Trabalho** ou **Criar Novo Trabalho**, o painel mostra um resumo do que vai
+fazer (instância, empresa, período, pendentes, abas, lote) e os avisos: ERP aberto/logado, não
+mexer no mouse/teclado, staging/retomada. O botão **Validar trabalho** valida somente o JSON
+escolhido antes; a continuação também valida os dias já OK se a caixa **Validar antes de
+continuar** estiver marcada. Se a validação bloquear, o painel pergunta se quer continuar **sem
+validar** naquela rodada. Cada campo e botão tem uma dica ao passar o mouse; o botão **Ajuda**
+mostra o guia completo, inclusive os parâmetros de diagnóstico e validação.
 
-**Novo trabalho / outra instância:** trabalho é um JSON por **instância + período**. Para começar
-do zero em outra instância, mude a **Instância** no topo, ajuste o período e marque
-**Novo trabalho (novo JSON)**. Sem essa marca, o script **continua** o trabalho existente do
-mesmo período/instância. Para continuar um trabalho de outra instância, basta escolhê-lo na
-lista: o painel troca a Instância para a do trabalho.
+**Novo trabalho / outra instância:** trabalho é um JSON por **instância + empresa + período**.
+Para começar do zero em outra instância, mude a **Instância** no topo, ajuste o período e clique em
+**Criar Novo Trabalho** — este botão **sempre** cria um JSON novo. Para retomar algo já existente,
+escolha o JSON na lista e use **Continuar Trabalho**. Ao escolher um trabalho de outra instância, o
+painel troca a Instância para a do trabalho.
 
 O processamento roda em um subprocesso elevado e o log aparece na janela. O painel já
 abre com **5 abas e lote 0 (todos os pendentes)**. Se fechar durante a execução, ele pergunta
@@ -273,10 +328,11 @@ Feito para rodar em horário de expediente: o robô só **toma o mouse/teclado**
 preparar o próximo lote de dias. No resto do tempo — enquanto o ERP está salvando — o computador
 é seu.
 
-**Como ligar**: na aba **Execução**, no bloco em destaque **“Modo trabalho — use o computador
-enquanto baixa”**, marque **Ligado**. A escolha é gravada na hora no `config.json`, então a
-próxima abertura já vem como você deixou. No console, use `--modo-trabalho` (ou
-`--sem-modo-trabalho` para desligar uma vez).
+**Como ligar**: no **topo da janela**, ao lado do botão Ajuda, clique no **ícone de boneco na
+mesa** (ficar azul = ligado; cinza = desligado). A escolha é gravada na hora no `config.json`,
+então a próxima abertura já vem como você deixou. O tempo de antecedência do aviso fica em
+**Configurações → “Modo trabalho — aviso antes de usar o PC”** (1 a 30 minutos). No console, use
+`--modo-trabalho` (ou `--sem-modo-trabalho` para desligar uma vez).
 
 **O que acontece**:
 
@@ -317,8 +373,19 @@ trabalho.
 O nome fica assim:
 
 ```
-trabalhos/trabalho_redenovoposto_2021-01-01_a_2021-06-30.json
+trabalhos/postosvilar_POSTO_VILAR_2021-01-01_a_2021-06-30.work
 ```
+
+**Sobre o arquivo `.work`**: por dentro é um JSON normal (pode abrir no Bloco de Notas ou num editor
+se precisar conferir), mas a extensão própria deixa claro que o arquivo é do Baixador — não é para
+renomear nem editar à mão. O nome traz **instância + nome da empresa + período**, sem o prefixo
+"trabalho_" (o arquivo já é um trabalho) e **sem data/hora de criação**. Quando já existe um arquivo
+com esse nome, entra um número no fim (`..._2.work`, `..._3.work`).
+
+**Trabalhos antigos**: os arquivos `.json` criados antes desta versão são **migrados
+automaticamente** na primeira vez que o painel abre (ou que o trabalho é usado no console). O
+conteúdo é preservado; o arquivo é renomeado para o padrão novo e o original fica como
+`*.json.bak` ao lado, por segurança.
 
 Cada dia é uma entrada. Exemplo:
 
@@ -531,9 +598,12 @@ minutos carregando. O script lia o contador cedo e via **0 registros** num grid 
 
 Agora existe **espera ativa** (`ERP.aguardar_pesquisa`):
 
-- respeita `espera_pesquisa` como respiro mínimo e depois **observa os indicadores do ERP**:
-  enquanto **Pesquisar** estiver desabilitado ou **Abortar Processamento** habilitado, a pesquisa
-  ainda está rodando;
+- **sai assim que a pesquisa termina**: antes dormia `espera_pesquisa` (2,5 s) mesmo com o grid já
+  pronto. Agora consulta os indicadores de imediato e volta em ~0,3 s no caso de um dia; o
+  `espera_pesquisa` funciona como respiro mínimo (limitado a 0,6 s) enquanto o ERP diz que ainda
+  está processando;
+- **observa os indicadores do ERP**: enquanto **Pesquisar** estiver desabilitado ou **Abortar
+  Processamento** habilitado, a pesquisa ainda está rodando;
 - a cada **30 s** grava no log e no painel `Pesquisando... 2min 30s (limite 30min)`, para você ver
   que não travou;
 - se passar de **`timeout_pesquisa`** (padrão 30 min), o dia vira **FALHA** com a mensagem
@@ -864,8 +934,8 @@ Se a rotina não funcionar:
 CLI útil: `--base`, `--pasta`, `--situacao`, `--situacao-indice`, `--limite`, `--teste`,
 `--data`, `--trabalho`, `--continuar`, `--de/--ate`, `--config`, `--diagnostico`,
 `--conferir`, `--todos`, `--sem-conferir`, `--falhas`, `--retentativas`, `--contar`,
-`--erp`. As opções de data (`--data`, `--de`, `--ate`, `--dias`) aceitam
-`01/01/2021`, `01-01-2021`, `01.01.2021` e `01012021`.
+`--erp`, `--empresa`, `--listar-empresas`. As opções de data (`--data`, `--de`, `--ate`,
+`--dias`) aceitam `01/01/2021`, `01-01-2021`, `01.01.2021` e `01012021`.
 
 ## Como testar falhas de conexão e diálogos
 
@@ -972,6 +1042,8 @@ ajusto o tratamento (fechar, repetir, abortar o dia ou parar tudo).
 ```json
 {
   "base": "redenovoposto",
+  "empresa": "",
+  "empresas": [],
   "pasta_xml": "~/Documents/REDE NOVO POSTO",
   "planilha": "D:\\Downloader\\_planilha_desativada.xlsx",
   "situacao": "Confirmado",
@@ -1013,6 +1085,11 @@ ajusto o tratamento (fechar, repetir, abortar o dia ou parar tudo).
 }
 ```
 
+- **empresa**: código da empresa/filial a baixar (ex.: `"001"`). Vazio = todas as empresas da
+  instância (comportamento antigo). Equivale a `--empresa 001` no console.
+- **empresas**: lista lida do ERP pelo botão **Identificar empresas** (código, nome, CNPJ e a
+  linha original). É só cache para o combo; apagar a lista não estraga nada, basta identificar de
+  novo.
 - **pasta_xml**: pasta raiz dos XMLs. O ERP cria as subpastas `EMPRESA\ANO\MÊS\MODELO\`.
   Por padrão fica **`Documentos\<instância>` do usuário que está rodando** (ex.:
   `Documentos\postocasarao`) — não é mais um caminho fixo de uma máquina. Quando a pasta é a
@@ -1078,6 +1155,28 @@ ajusto o tratamento (fechar, repetir, abortar o dia ou parar tudo).
 - **atualizacao_canal**: `"estavel"` (release `latest`) ou `"pre"` (inclui pre-releases).
 - **atualizacao_intervalo_horas**: intervalo mínimo entre verificações automáticas (padrão 24).
 
+### Esperas: por condição, não por tempo fixo
+
+O preenchimento dos campos era lento porque o programa **dormia** um tempo fixo em cada passo
+(“espera 0,8 s e segue”), mesmo quando o ERP já tinha respondido. Agora existe `ERP._esperar_ate`:
+consulta a condição em intervalos curtos (30 ms a 200 ms) e **segue assim que ela acontece**, com o
+mesmo limite de tempo de antes como rede de segurança.
+
+| Passo | Antes | Agora |
+|---|---|---|
+| clique em campo | 0,20 s | 0,08 s |
+| digitar data | 0,70 s de sono | espera o campo receber a data |
+| entre data inicial/final | 0,40–0,50 s | confirma o valor lido |
+| limpar pesquisa | 1,00 s | espera o botão desabilitar |
+| escolher situação | ~1,85 s+ | espera o popup abrir/fechar e aplicar |
+| pesquisa | sempre 2,50 s | 0,60 s de respiro + indicadores |
+| abrir tela (retry) | 1,00 s | 0,40 s |
+| seletor de pasta | ~2,4 s | espera o diálogo fechar |
+
+Medido no fluxo de um dia (preencher + pesquisar): **~8,4 s → ~1,6 s**. Em 30 dias, cerca de
+**4 min a menos**; em 120 dias, perto de **13 min**. Nenhuma condição de segurança foi removida —
+só passou a ser verificada em vez de presumida por tempo.
+
 O **repositório de atualização não fica no config**: é fixo no programa
 (`versao.py → REPO = "hivemind0800/downloader-erp"`).
 - **modo_trabalho**: liga o modo trabalho (no `config.json` atual está `true`; o padrão de fábrica é
@@ -1092,7 +1191,9 @@ O **repositório de atualização não fica no config**: é fixo no programa
 
 ## Arquivos gerados
 
-- `trabalhos/trabalho_<base>_<inicio>_a_<fim>.json` — o trabalho (fonte de verdade).
+- `trabalhos/<base>_<empresa>_<inicio>_a_<fim>.work` — o trabalho (fonte de verdade). Por dentro é
+  JSON; a extensão é do programa. Trabalhos antigos em `.json` são migrados sozinhos na primeira
+  carga (o original fica como `*.json.bak`).
 - `trabalhos/..._export.csv` — exportação mensal (quando você usa a opção 3).
 - `trabalhos/ultimo.txt` — aponta para o último trabalho usado (para `--continuar`).
 - `manifestos/<base>_<data>.json` — arquivos conferidos de cada dia (auditoria e retry), com

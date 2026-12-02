@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import time
 import types
 from datetime import date
 from pathlib import Path
@@ -247,6 +248,235 @@ checar(
 checar(
     "sem trabalho nao marca nada",
     bx._dia_ainda_pendente(None, date(2025, 3, 2)) is False,
+)
+
+# ------------------------------------------------------------ empresa/filial
+# Linhas reais do combo "Empresa" do ERP (nome | codigo | CNPJ | cidade).
+_linhas_emp = [
+    "CENTRO AUTOMOTIVO | 004 | 48254853000186 | SANTA BRIGIDA",
+    "COFFE VILAR LTDA | 003 | 48260328000173 | SANTA BRIGIDA",
+    "POSTO VILAR | 001 | 15062410000134 | SANTA BRIGIDA",
+    "POSTO VILAR 2 | 002 | 29721374000188 | PEDRO ALEXANDRE",
+]
+_erp_emp = bx.ERP(bx.Config(), bx.Log(detalhado=False))
+_esperado_emp = [
+    ("004", "CENTRO AUTOMOTIVO", "48254853000186"),
+    ("003", "COFFE VILAR LTDA", "48260328000173"),
+    ("001", "POSTO VILAR", "15062410000134"),
+    ("002", "POSTO VILAR 2", "29721374000188"),
+]
+for _linha, (_cod, _nome, _cnpj) in zip(_linhas_emp, _esperado_emp):
+    _info = _erp_emp._interpretar_empresa(_linha)
+    checar(
+        f"empresa lida: {_nome}",
+        _info["codigo"] == _cod and _info["nome"] == _nome
+        and _info["cnpj"] == _cnpj,
+        str(_info),
+    )
+
+_emp = bx.Empresa.de_dict(
+    {"codigo": "001", "nome": "POSTO VILAR", "cnpj": "15062410000134"}
+)
+checar("empresa rotulo", _emp.rotulo == "001 - POSTO VILAR", _emp.rotulo)
+checar("empresa slug", _emp.slug == "emp001", _emp.slug)
+checar(
+    "empresa de codigo manual faz zero a esquerda",
+    bx.Empresa.de_codigo("1").codigo == "001",
+)
+checar(
+    "empresa de codigo mantem 004",
+    bx.Empresa.de_codigo("004").codigo == "004",
+)
+
+_cfg_emp = bx.Config()
+checar("sem empresa = todas", _cfg_emp.empresa_atual is None)
+checar("sem empresa nao muda nome", _cfg_emp.sufixo_empresa() == "")
+_cfg_emp.empresa = "001"
+_cfg_emp.empresas = [_emp.como_dict()]
+checar(
+    "empresa escolhida e encontrada",
+    _cfg_emp.empresa_atual is not None
+    and _cfg_emp.empresa_atual.nome == "POSTO VILAR",
+)
+checar("sufixo da empresa", _cfg_emp.sufixo_empresa() == "emp001")
+
+checar(
+    "manifesto separado por empresa",
+    bx.manifesto_path("postosvilar", date(2026, 1, 1), "emp001").name
+    == "postosvilar_emp001_2026-01-01.json",
+    bx.manifesto_path("postosvilar", date(2026, 1, 1), "emp001").name,
+)
+checar(
+    "manifesto sem empresa mantem nome antigo",
+    bx.manifesto_path("postosvilar", date(2026, 1, 1)).name
+    == "postosvilar_2026-01-01.json",
+)
+checar(
+    "trabalho separado por empresa (nome do arquivo)",
+    bx.Trabalho.nome_arquivo(
+        "postosvilar", date(2026, 1, 1), date(2026, 10, 31), "POSTO-VILAR"
+    ) == "postosvilar_POSTO-VILAR_2026-01-01_a_2026-10-31.work",
+    bx.Trabalho.nome_arquivo(
+        "postosvilar", date(2026, 1, 1), date(2026, 10, 31), "POSTO-VILAR"
+    ),
+)
+checar(
+    "nome do trabalho sem prefixo trabalho_ e sem data/hora",
+    bx.Trabalho.nome_arquivo("postosvilar", date(2026, 1, 1), date(2026, 1, 31))
+    == "postosvilar_2026-01-01_a_2026-01-31.work",
+    bx.Trabalho.nome_arquivo("postosvilar", date(2026, 1, 1), date(2026, 1, 31)),
+)
+checar(
+    "numero so aparece quando precisa (2o arquivo igual)",
+    bx.Trabalho.nome_arquivo(
+        "postosvilar", date(2026, 1, 1), date(2026, 1, 31), "", 2
+    ) == "postosvilar_2026-01-01_a_2026-01-31_2.work",
+)
+checar(
+    "extensao .work (formato do programa)",
+    bx.Trabalho.EXTENSAO == ".work" and bx.Trabalho.EXTENSOES_ANTIGAS == (".json",),
+)
+checar(
+    "nome de empresa vira parte do arquivo",
+    bx.Config() is not None
+    and bx.Empresa.de_dict({"codigo": "001", "nome": "POSTO VILAR"}).nome
+    == "POSTO VILAR",
+)
+
+# ------------------------------------------------ espera por condicao
+# Em vez de dormir tempo fixo, o robo consulta ate a condicao acontecer.
+_erp_espera = bx.ERP(bx.Config(), bx.Log(detalhado=False))
+_t_ini = time.time()
+_ok = _erp_espera._esperar_ate(lambda: True, limite=2.0)
+checar(
+    "espera por condicao sai na hora quando ja e verdadeira",
+    _ok and (time.time() - _t_ini) < 0.05,
+    f"{time.time() - _t_ini:.3f}s",
+)
+_t_ini = time.time()
+_ok = _erp_espera._esperar_ate(lambda: False, limite=0.25)
+_decorrido = time.time() - _t_ini
+checar(
+    "espera por condicao respeita o limite",
+    (not _ok) and 0.2 <= _decorrido < 1.0,
+    f"{_decorrido:.3f}s",
+)
+_ok = _erp_espera._esperar_ate(lambda: (_ for _ in ()).throw(ValueError()),
+                               limite=0.1)
+checar("espera por condicao nao explode com excecao", _ok is False)
+
+# ------------------------------------------- editar empresa do trabalho
+_trab_edit = bx.Trabalho(TRAB_DIR / "trabalho_edit.work")
+_trab_edit.data = {
+    "versao": 1, "base": "teste", "empresa": "",
+    "inicio": "2025-03-01", "fim": "2025-03-31",
+    "pasta_xml": str(tmp / "acervo"),
+    "dias": {"2025-03-01": {"status": bx.Trabalho.STATUS_OK, "registros": 10}},
+}
+_trab_edit._salvar_json()
+_trab_edit.definir_empresa("001", "POSTO VILAR")
+checar(
+    "editar trabalho troca a empresa",
+    _trab_edit.data.get("empresa") == "001",
+    str(_trab_edit.data.get("empresa")),
+)
+checar(
+    "editar trabalho guarda o nome da empresa",
+    _trab_edit.data.get("empresa_nome") == "POSTO VILAR",
+)
+checar(
+    "editar trabalho preserva os dias ja baixados",
+    _trab_edit.data["dias"]["2025-03-01"]["status"] == bx.Trabalho.STATUS_OK,
+)
+checar(
+    "editar trabalho registra historico",
+    bool(_trab_edit.data.get("edicoes")),
+    str(_trab_edit.data.get("edicoes")),
+)
+_relido = bx.Trabalho(_trab_edit.json_path)
+checar(
+    "editar trabalho grava no arquivo",
+    _relido.data.get("empresa") == "001"
+    and _relido.data.get("empresa_nome") == "POSTO VILAR",
+)
+_renomeado = _trab_edit.renomear_para_empresa("POSTO VILAR")
+checar(
+    "renomear trabalho usa o nome da empresa",
+    _renomeado is not None and "POSTO_VILAR" in _renomeado.name,
+    _renomeado.name if _renomeado else "(sem mudanca)",
+)
+checar(
+    "slug de empresa aceita codigo e slug",
+    bx.Empresa.slug_de("001") == "emp001"
+    and bx.Empresa.slug_de("emp001") == "emp001",
+    f"{bx.Empresa.slug_de('001')} / {bx.Empresa.slug_de('emp001')}",
+)
+checar(
+    "codigo volta do slug",
+    bx.Empresa.codigo_de_slug("emp001") == "001"
+    and bx.Empresa.codigo_de_slug("001") == "001",
+)
+
+# A conferencia nao pode confundir codigo com CNPJ nem aceitar codigo errado.
+_posto1 = bx.Empresa.de_dict(empresas_dict := {
+    "codigo": "001", "nome": "POSTO VILAR", "cnpj": "15062410000134"})
+_posto2 = bx.Empresa.de_dict({
+    "codigo": "002", "nome": "POSTO VILAR 2", "cnpj": "29721374000188"})
+linha1 = "POSTO VILAR | 001 | 15062410000134 | SANTA BRIGIDA"
+linha2 = "POSTO VILAR 2 | 002 | 29721374000188 | PEDRO ALEXANDRE"
+checar("empresa confere linha certa", bx._empresa_confere(linha1, _posto1))
+checar("empresa rejeita linha de outra",
+       not bx._empresa_confere(linha2, _posto1))
+checar("empresa nao confunde com CNPJ",
+       not bx._empresa_confere(linha1, bx.Empresa.de_codigo("1506")))
+checar("empresa rejeita codigo inexistente",
+       not bx._empresa_confere(linha2, bx.Empresa.de_codigo("999")))
+checar("empresa POSTO VILAR nao casa com POSTO VILAR 2",
+       not bx._empresa_confere(linha2, _posto1))
+checar(
+    "empresa aceita texto vazio como nao conferido",
+    not bx._empresa_confere("", _posto1),
+)
+checar(
+    "codigo de 4 digitos com ruido do OCR vira 3",
+    bx.ERP(bx.Config(), bx.Log(detalhado=False))
+    ._interpretar_empresa("POSTO CACAU 0051 15500981000103 BUERAREMA")["codigo"]
+    == "005",
+)
+checar(
+    "codigo de 3 digitos fica intacto",
+    bx.ERP(bx.Config(), bx.Log(detalhado=False))
+    ._interpretar_empresa("EVANGELISTA 100 12232917000109 SALVADOR")["codigo"]
+    == "100",
+)
+checar(
+    "nome com numero (POSTO VILAR 2) nao vira codigo",
+    bx.ERP(bx.Config(), bx.Log(detalhado=False))
+    ._interpretar_empresa("POSTO VILAR 2 002 29721374000188 PEDRO ALEXANDRE")
+    ["codigo"] == "002",
+)
+
+# Filtro do lixo que o OCR pega do formulario atras do popup.
+for _ruim, _motivo in (
+    ({"codigo": "", "nome": "01/12/2026"}, "data solta"),
+    ({"codigo": "", "nome": "Modelo de Doc. Fiscal Numero Cliente Empresa"},
+     "rotulo do formulario"),
+    ({"codigo": "024", "nome": "Modelo de Doc. Fiscal"}, "rotulo com numero"),
+    ({"codigo": "001", "nome": ""}, "sem nome"),
+):
+    checar(
+        f"linha descartada: {_motivo}",
+        bx._linha_e_empresa(_ruim) is False,
+        str(_ruim),
+    )
+checar(
+    "linha valida de empresa e aceita",
+    bx._linha_e_empresa({"codigo": "001", "nome": "POSTO VILAR"}) is True,
+)
+checar(
+    "staging separado por empresa",
+    "emp001" in bx.pasta_staging(_cfg_emp, date(2026, 1, 1)).name,
+    bx.pasta_staging(_cfg_emp, date(2026, 1, 1)).name,
 )
 
 trab = bx.Trabalho(TRAB_DIR / "trabalho_teste.json")

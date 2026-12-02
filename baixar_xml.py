@@ -1243,6 +1243,106 @@ BLOCO_ROTULOS = {
 }
 
 
+# ---------------------------------------------------------------------------
+# Empresa (filial) dentro da instancia
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Empresa:
+    """Uma empresa/filial da instancia, como aparece no combo do ERP.
+
+    O mesmo Adaptive Business pode ter varias empresas (matriz/filiais); cada
+    uma tem um codigo curto ("001") e um CNPJ. O download e feito empresa por
+    empresa, e o trabalho/manifesto carregam esse codigo para nao misturar os
+    acervos.
+    """
+
+    codigo: str = ""
+    nome: str = ""
+    cnpj: str = ""
+    texto: str = ""          # linha inteira como veio do ERP
+
+    @property
+    def rotulo(self) -> str:
+        """Texto curto para o painel e para os logs."""
+        nome = self.nome or self.texto or "?"
+        if self.codigo:
+            return f"{self.codigo} - {nome}"
+        return nome
+
+    @property
+    def slug(self) -> str:
+        """Pedaco de nome de arquivo: usa o codigo, que e estavel."""
+        if self.codigo:
+            return re.sub(r"[^0-9A-Za-z_-]+", "_", f"emp{self.codigo}")
+        base = self.nome or self.texto or ""
+        return re.sub(r"[^0-9A-Za-z_-]+", "_", base)[:24] or "empresa"
+
+    @staticmethod
+    def slug_de(valor: str) -> str:
+        """Aceita codigo ("001"), slug ("emp001") ou vazio e devolve o slug."""
+        texto = str(valor or "").strip()
+        if not texto:
+            return ""
+        m = re.fullmatch(r"emp([0-9A-Za-z_-]+)", texto)
+        if m:
+            return texto
+        return Empresa.de_codigo(texto).slug
+
+    @staticmethod
+    def codigo_de_slug(valor: str) -> str:
+        """Caminho inverso: "emp001" -> "001"; codigo puro fica igual."""
+        texto = str(valor or "").strip()
+        m = re.fullmatch(r"emp([0-9A-Za-z_-]+)", texto)
+        if m:
+            return m.group(1)
+        return texto
+
+    def como_dict(self) -> dict:
+        return {
+            "codigo": self.codigo,
+            "nome": self.nome,
+            "cnpj": self.cnpj,
+            "texto": self.texto,
+        }
+
+    @classmethod
+    def de_dict(cls, dados: dict) -> "Empresa":
+        if not isinstance(dados, dict):
+            return cls()
+        return cls(
+            codigo=str(dados.get("codigo") or "").strip(),
+            nome=str(dados.get("nome") or "").strip(),
+            cnpj=re.sub(r"\D", "", str(dados.get("cnpj") or "")),
+            texto=str(dados.get("texto") or "").strip(),
+        )
+
+    @classmethod
+    def de_codigo(cls, codigo: str, nome: str = "") -> "Empresa":
+        """Cria a partir do codigo digitado (modo manual, sem ler o ERP)."""
+        limpo = re.sub(r"[^0-9A-Za-z_-]", "", str(codigo or ""))
+        if limpo.isdigit():
+            limpo = limpo.zfill(3)
+        return cls(codigo=limpo, nome=nome.strip(), texto=nome.strip())
+
+
+def normalizar_empresas(valor) -> list[dict]:
+    """Aceita o formato antigo (lista de dicts) e devolve sempre dicts."""
+    if not isinstance(valor, list):
+        return []
+    out = []
+    for item in valor:
+        if isinstance(item, dict):
+            info = Empresa.de_dict(item)
+        elif isinstance(item, str):
+            info = Empresa.de_codigo(item)
+        else:
+            continue
+        if info.codigo or info.nome:
+            out.append(info.como_dict())
+    return out
+
+
 def normalizar_bloco(valor) -> str:
     """Aceita 0/1/7/15/'dia'/'semana'/'mes' e devolve um modo valido."""
     texto = str(valor if valor is not None else "dia").strip().lower()
@@ -1274,6 +1374,10 @@ class Config:
     planilha: Path = APP_DIR / "NOVO POSTO - XML.xlsx"
     situacao: str = "Confirmado"
     situacao_indice: int = 1          # Cancelado(0), Confirmado(1), Denegado(2)...
+    # Empresa/filial escolhida dentro da instancia. Vazio = todas (comportamento
+    # antigo, sem filtro). `empresas` guarda a lista lida do ERP para o combo.
+    empresa: str = ""
+    empresas: list = field(default_factory=list)
     espera_pesquisa: float = 2.5
     timeout_pesquisa: int = 1800       # tempo maximo esperando a pesquisa terminar
     timeout_salvamento: int = 7200    # 2 horas (limite total)
@@ -1321,9 +1425,44 @@ class Config:
             return expandir_caminho(self.pasta_tmp)
         return self.pasta_xml.parent / "_tmp_baixador"
 
+    @property
+    def empresa_atual(self) -> Optional[Empresa]:
+        """Empresa escolhida (None = todas as empresas da instancia)."""
+        codigo = str(self.empresa or "").strip()
+        if not codigo:
+            return None
+        for item in self.empresas or []:
+            info = Empresa.de_dict(item)
+            if info.codigo == codigo or info.nome == codigo:
+                return info
+        return Empresa.de_codigo(codigo)
+
+    def sufixo_empresa(self) -> str:
+        """Pedaco do nome de trabalho/manifesto: vazio quando sao todas."""
+        emp = self.empresa_atual
+        return emp.slug if emp is not None else ""
+
+    def nome_empresa(self) -> str:
+        """Nome da empresa para o NOME DO ARQUIVO (vazio = todas).
+
+        Usa o nome como o operador ve no ERP ("POSTO VILAR"), trocando espacos
+        e acentos por "_"; cai para o codigo se o nome nao for conhecido.
+        """
+        emp = self.empresa_atual
+        if emp is None:
+            return ""
+        bruto = (emp.nome or "").strip()
+        if not bruto:
+            return emp.codigo or ""
+        limpo = re.sub(r"\s+", "-", bruto)
+        limpo = re.sub(r"[^0-9A-Za-z_-]+", "", limpo).strip("-_")
+        return limpo or emp.codigo or ""
+
     def __post_init__(self) -> None:
         # Aceita "~", %USERPROFILE% e caminhos relativos vindos do config.json.
         self.pasta_xml = expandir_caminho(self.pasta_xml)
+        self.empresas = normalizar_empresas(self.empresas)
+        self.empresa = str(self.empresa or "").strip()
 
     @classmethod
     def load(cls) -> "Config":
@@ -1346,6 +1485,8 @@ class Config:
                                 value = bool(value)
                         elif key == "bloco_modo":
                             value = normalizar_bloco(value)
+                        elif key == "empresas":
+                            value = normalizar_empresas(value)
                         setattr(cfg, key, value)
             except Exception as exc:
                 print(f"AVISO: config.json invalido ({exc}); usando padroes.")
@@ -1368,6 +1509,8 @@ class Config:
                 continue
         data = {
             "base": self.base,
+            "empresa": self.empresa,
+            "empresas": normalizar_empresas(self.empresas),
             "pasta_xml": pasta_txt,
             "planilha": str(self.planilha),
             "situacao": self.situacao,
@@ -1807,13 +1950,22 @@ class Manifesto:
     meio, o manifesto tem menos arquivos que o marcado e o dia falha.
     """
 
-    def __init__(self, base: str, d: date, situacao: str = ""):
+    def __init__(self, base: str, d: date, situacao: str = "",
+                 empresa: str = ""):
+        """`empresa` aceita o codigo ("001") ou o slug ("emp001") do arquivo.
+
+        O nome do arquivo usa SEMPRE o slug; o JSON guarda o codigo, que e o
+        que o operador ve no painel.
+        """
         MANIFESTOS_DIR.mkdir(parents=True, exist_ok=True)
-        slug = re.sub(r"[^0-9A-Za-z_-]+", "_", base or "base")
-        self.path = MANIFESTOS_DIR / f"{slug}_{d:%Y-%m-%d}.json"
+        slug = Empresa.slug_de(empresa)
+        codigo = Empresa.codigo_de_slug(empresa)
+        self.empresa = codigo
+        self.path = manifesto_path(base, d, slug)
         self.data: dict = {
             "versao": 1,
             "base": base,
+            "empresa": codigo,
             "data": d.isoformat(),
             "situacao": situacao,
             "marcados": 0,
@@ -1838,8 +1990,9 @@ class Manifesto:
         self.arquivos: set[str] = set(self.data.get("arquivos") or [])
 
     @staticmethod
-    def para(base: str, d: date, situacao: str = "") -> "Manifesto":
-        return Manifesto(base, d, situacao)
+    def para(base: str, d: date, situacao: str = "",
+             empresa: str = "") -> "Manifesto":
+        return Manifesto(base, d, situacao, empresa)
 
     def total(self) -> int:
         return len(self.arquivos)
@@ -2000,7 +2153,11 @@ class Manifesto:
 # ---------------------------------------------------------------------------
 
 def pasta_staging(cfg: "Config", d: date) -> Path:
-    return cfg.staging_root / f"{d:%Y-%m-%d}"
+    # Uma pasta por empresa quando ha filtro: senao os XMLs de empresas
+    # diferentes se misturariam e o manifesto nao fecharia.
+    empresa = cfg.sufixo_empresa() if hasattr(cfg, "sufixo_empresa") else ""
+    extra = f"_{empresa}" if empresa else ""
+    return cfg.staging_root / f"{d:%Y-%m-%d}{extra}"
 
 
 def semear_manifesto(
@@ -2041,7 +2198,7 @@ def evidencias_do_dia(cfg: "Config", d: date) -> tuple[int, int]:
     except Exception:
         pass
     try:
-        man = Manifesto.para(cfg.base, d, cfg.situacao)
+        man = Manifesto.para(cfg.base, d, cfg.situacao, cfg.sufixo_empresa())
         marcados_man = safe_int(man.data.get("marcados"))
     except Exception:
         pass
@@ -2242,8 +2399,14 @@ class Trabalho:
 
     def __init__(self, json_path: Path):
         self.json_path = Path(json_path)
+        # Aceita .work (formato atual), .json (trabalhos antigos) e .xlsx
+        # (modo legado de planilha).
         if self.json_path.suffix.lower() == ".xlsx":
-            self.json_path = self.json_path.with_suffix(".json")
+            self.json_path = self.json_path.with_suffix(Trabalho.EXTENSAO)
+        if self.json_path.suffix.lower() not in (
+            Trabalho.EXTENSAO, *Trabalho.EXTENSOES_ANTIGAS,
+        ):
+            self.json_path = self.json_path.with_suffix(Trabalho.EXTENSAO)
         self.xlsx_path = self.json_path.with_suffix(".xlsx")
         self.data: dict = {}
         if self.json_path.exists():
@@ -2253,11 +2416,34 @@ class Trabalho:
                 self.data = {}
 
     # ---- criacao / carga ----------------------------------------------
+    # Extensao propria do programa: por dentro e JSON, mas o nome deixa claro
+    # que o arquivo e do Baixador e nao deve ser aberto/editado a mao.
+    EXTENSAO = ".work"
+    # Extensao antiga (.json), aceita para nao perder trabalhos ja criados.
+    EXTENSOES_ANTIGAS = (".json",)
+
     @staticmethod
-    def nome_arquivo(base: str, inicio: date, fim: date, sufixo: str = "") -> str:
-        b = re.sub(r"[^0-9A-Za-z_-]+", "_", base or "base")
-        extra = f"_{sufixo}" if sufixo else ""
-        return f"trabalho_{b}_{inicio:%Y-%m-%d}_a_{fim:%Y-%m-%d}{extra}.json"
+    def nome_arquivo(base: str, inicio: date, fim: date,
+                     empresa_nome: str = "", numero: int = 0) -> str:
+        """Nome do arquivo de trabalho.
+
+        Formato: `<instancia>_<empresa>_<inicio>_a_<fim>.work`
+        Ex.: `postosvilar_posto-vilar_2026-01-01_a_2026-10-31.work`
+
+        Sem o prefixo "trabalho_" (o arquivo ja e um trabalho) e sem data/hora
+        de criacao. Quando ja existe um arquivo com esse nome, `numero` entra
+        como sufixo (`..._2.work`).
+        """
+        inst = re.sub(r"[^0-9A-Za-z_-]+", "_", base or "base").strip("_")
+        emp = re.sub(r"[^0-9A-Za-z_-]+", "_", empresa_nome or "").strip("_")
+        partes = [inst]
+        if emp:
+            partes.append(emp)
+        partes.append(f"{inicio:%Y-%m-%d}_a_{fim:%Y-%m-%d}")
+        nome = "_".join(partes)
+        if numero > 1:
+            nome += f"_{numero}"
+        return nome + Trabalho.EXTENSAO
 
     @classmethod
     def criar(
@@ -2270,13 +2456,36 @@ class Trabalho:
         estado: "Estado",
         refazer: bool = False,
         sufixo: str = "",
+        empresa: str = "",
+        empresa_nome: str = "",
     ) -> "Trabalho":
+        """Cria o trabalho.
+
+        `empresa` e o CODIGO ("001") gravado no JSON (usado nos manifestos e no
+        staging). `empresa_nome` e o nome que aparece no NOME DO ARQUIVO, para
+        o operador reconhecer o trabalho sem abrir. `sufixo` nao e mais usado
+        no nome (o numero de desambiguacao e automatico).
+        """
         TRABALHOS_DIR.mkdir(parents=True, exist_ok=True)
-        path = TRABALHOS_DIR / cls.nome_arquivo(base, inicio, fim, sufixo)
+        codigo = str(empresa or "").strip()
+        nome_emp = (empresa_nome or "").strip()
+        if not nome_emp and codigo:
+            nome_emp = Empresa.de_codigo(codigo).nome or codigo
+        # Se ja existe um arquivo com esse nome, acrescenta _2, _3...
+        # (nunca usa data/hora no nome).
+        numero = 1
+        while True:
+            nome = cls.nome_arquivo(base, inicio, fim, nome_emp, numero)
+            path = TRABALHOS_DIR / nome
+            if not path.exists():
+                break
+            numero += 1
         t = cls(path)
         t.data = {
             "versao": 1,
             "base": base,
+            "empresa": codigo,
+            "empresa_nome": nome_emp,
             "inicio": inicio.isoformat(),
             "fim": fim.isoformat(),
             "pasta_xml": str(pasta_xml),
@@ -2316,15 +2525,191 @@ class Trabalho:
         return t
 
     @classmethod
+    def arquivos(cls) -> list[Path]:
+        """Todos os arquivos de trabalho, `.work` (atual) e `.json` (antigos)."""
+        TRABALHOS_DIR.mkdir(parents=True, exist_ok=True)
+        vistos: set[Path] = set()
+        out: list[Path] = []
+        for padrao in (f"*{cls.EXTENSAO}", "*.json"):
+            for p in sorted(TRABALHOS_DIR.glob(padrao)):
+                try:
+                    if not p.is_file():
+                        continue
+                except OSError:
+                    continue
+                # Ignora lixo: ultimo.txt, exportações e afins.
+                if p.name.lower().startswith(("ultimo", "export")):
+                    continue
+                chave = p.resolve()
+                if chave in vistos:
+                    continue
+                vistos.add(chave)
+                out.append(p)
+        return out
+
+    @classmethod
+    def migrar_legado(cls, path: Path) -> Optional[Path]:
+        """Converte um trabalho antigo `.json` para `.work` na primeira carga.
+
+        Mantem o conteudo exatamente igual (o arquivo e JSON por dentro) e so
+        ajusta o nome: tira o prefixo "trabalho_", tira a data/hora de criacao
+        e usa o NOME da empresa no lugar do codigo. Devolve o novo caminho, ou
+        None quando nao havia nada a migrar.
+
+        Nada e apagado: o `.json` original fica ao lado como `*.json.bak`.
+        """
+        path = Path(path)
+        if path.suffix.lower() != ".json":
+            return None
+        try:
+            dados = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(dados, dict):
+            return None
+
+        def _data(txt: str) -> Optional[date]:
+            try:
+                return date.fromisoformat(str(txt)[:10])
+            except Exception:
+                return None
+
+        inicio = _data(dados.get("inicio") or "")
+        fim = _data(dados.get("fim") or "")
+        if inicio is None or fim is None:
+            return None
+        base = str(dados.get("base") or "")
+        codigo = str(dados.get("empresa") or "")
+        nome_emp = str(dados.get("empresa_nome") or "").strip()
+        if not nome_emp and codigo:
+            # JSON antigo so tinha o codigo: procura o nome na lista de
+            # empresas que o painel ja leu do ERP.
+            try:
+                cfg = Config.load()
+                for item in cfg.empresas or []:
+                    info = Empresa.de_dict(item)
+                    if info.codigo == codigo and info.nome:
+                        nome_emp = info.nome
+                        break
+            except Exception:
+                pass
+        if not nome_emp and codigo:
+            nome_emp = codigo
+
+        numero = 1
+        while True:
+            nome = cls.nome_arquivo(base, inicio, fim, nome_emp, numero)
+            destino = TRABALHOS_DIR / nome
+            if not destino.exists() or destino.resolve() == path.resolve():
+                break
+            numero += 1
+        if destino.resolve() == path.resolve():
+            return None
+
+        # Completa o que faltava no JSON antigo, sem mexer nos dias.
+        if nome_emp and not dados.get("empresa_nome"):
+            dados["empresa_nome"] = nome_emp
+        try:
+            destino.write_text(
+                json.dumps(dados, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+        except Exception:
+            return None
+        # Guarda o original (nao apaga): fica claro de onde veio.
+        try:
+            antigo = path.with_suffix(".json.bak")
+            if antigo.exists():
+                antigo.unlink()
+            path.rename(antigo)
+        except Exception:
+            pass
+        return destino
+
+    def definir_empresa(self, codigo: str, nome: str = "") -> None:
+        """Troca a empresa do trabalho (ex.: comecou com todas, agora so uma).
+
+        Grava o codigo e o nome no arquivo. Os dias ja baixados NAO sao
+        apagados: o que foi baixado continua valendo e o restante passa a ser
+        baixado com o filtro novo. Os manifestos antigos (sem empresa) ficam
+        onde estao e nao atrapalham a conferencia dos dias novos.
+        """
+        codigo = str(codigo or "").strip()
+        nome = str(nome or "").strip()
+        anterior = str(self.data.get("empresa") or "")
+        self.data["empresa"] = codigo
+        self.data["empresa_nome"] = nome
+        self.tocar()
+        self.registrar_edicao(
+            f"empresa {anterior or 'todas'} -> {codigo or 'todas'}"
+            + (f" ({nome})" if nome else "")
+        )
+        self._salvar_json()
+
+    def registrar_edicao(self, texto: str) -> None:
+        """Guarda no proprio arquivo o historico de edicoes do trabalho."""
+        try:
+            hist = self.data.setdefault("edicoes", [])
+            if not isinstance(hist, list):
+                hist = []
+                self.data["edicoes"] = hist
+            hist.append({
+                "em": datetime.now().isoformat(timespec="seconds"),
+                "o_que": str(texto or "")[:300],
+            })
+            # Mantem so as 50 ultimas, para o arquivo nao crescer sem limite.
+            if len(hist) > 50:
+                del hist[:-50]
+        except Exception:
+            pass
+
+    def tocar(self) -> None:
+        """Marca o trabalho como alterado agora (ordena a lista por isto)."""
+        self.data["atualizado_em"] = datetime.now().isoformat(timespec="seconds")
+
+    def renomear_para_empresa(self, nome_empresa: str) -> Optional[Path]:
+        """Renomeia o arquivo para refletir a empresa nova.
+
+        Devolve o caminho novo, ou None quando nao foi preciso/o arquivo
+        destino ja existia. O conteudo nao muda.
+        """
+        try:
+            novo_nome = Trabalho.nome_arquivo(
+                str(self.data.get("base") or ""),
+                self.inicio(),
+                self.fim(),
+                nome_empresa,
+            )
+        except Exception:
+            return None
+        destino = self.json_path.parent / novo_nome
+        if destino.resolve() == self.json_path.resolve():
+            return None
+        if destino.exists():
+            # Ja existe um arquivo com esse nome: mantem o atual (o operador
+            # decide o que fazer) e avisa.
+            return None
+        try:
+            self.json_path.rename(destino)
+        except Exception:
+            return None
+        self.json_path = destino
+        self.xlsx_path = destino.with_suffix(".xlsx")
+        self.definir_ultimo()
+        return destino
+
+    @classmethod
     def carregar(cls, path: Path) -> "Trabalho":
         path = Path(path)
         if path.suffix.lower() == ".xlsx":
-            json_path = path.with_suffix(".json")
-        else:
-            json_path = path
-        t = cls(json_path)
+            path = path.with_suffix(cls.EXTENSAO)
+        # Retrocompatibilidade: trabalho antigo em .json passa a .work.
+        if path.suffix.lower() == ".json" and path.exists():
+            novo = cls.migrar_legado(path)
+            if novo is not None:
+                path = novo
+        t = cls(path)
         if not t.data:
-            xlsx = json_path.with_suffix(".xlsx")
+            xlsx = path.with_suffix(".xlsx")
             if xlsx.exists():
                 t._ler_xlsx()
             if not t.data:
@@ -2343,7 +2728,7 @@ class Trabalho:
                     return cls.carregar(p)
             except Exception:
                 pass
-        arquivos = sorted(TRABALHOS_DIR.glob("trabalho_*.json"),
+        arquivos = sorted(cls.arquivos(),
                           key=lambda p: p.stat().st_mtime, reverse=True)
         if arquivos:
             return cls.carregar(arquivos[0])
@@ -2364,8 +2749,7 @@ class Trabalho:
             except Exception:
                 pass
         arquivos = sorted(
-            TRABALHOS_DIR.glob("trabalho_*.json"),
-            key=lambda p: p.stat().st_mtime, reverse=True,
+            cls.arquivos(), key=lambda p: p.stat().st_mtime, reverse=True,
         )
         for p in arquivos:
             t = cls(p)
@@ -2386,9 +2770,10 @@ class Trabalho:
     def listar(cls) -> list["Trabalho"]:
         TRABALHOS_DIR.mkdir(parents=True, exist_ok=True)
         out: list[Trabalho] = []
-        for p in TRABALHOS_DIR.glob("trabalho_*.json"):
+        # carregar() migra .json antigos para .work na primeira leitura.
+        for p in cls.arquivos():
             try:
-                t = cls(p)
+                t = cls.carregar(p)
                 if t.data:
                     out.append(t)
             except Exception:
@@ -2907,6 +3292,12 @@ class ErroSessaoERP(ErroERP):
 
 class SessaoExpirada(RuntimeError):
     """A rodada precisa parar: o ERP perdeu a conexao/sessao com o servidor."""
+
+
+# Quantas vezes rolar a lista de empresas antes de desistir. A lista do ERP tem
+# umas 7 linhas visiveis e pode ter dezenas de empresas; 40 rolagens cobrem com
+# folga (o laco tambem para quando o conteudo para de mudar).
+_MAX_ROLAGENS_LISTA = 40
 
 
 @dataclass
@@ -3533,6 +3924,58 @@ class ERP:
         except Exception:
             return ""
 
+    def _ocr_linhas(self, path: str) -> list[dict]:
+        """OCR da imagem inteira, uma vez, devolvendo as linhas com posicao.
+
+        Cada item tem `texto`, `x`, `y`, `w`, `h` (pixels da imagem). Uma
+        chamada so para a lista toda: antes era uma chamada de PowerShell por
+        linha, o que abria dezenas de consoles e demorava.
+        """
+        if not path:
+            return []
+        helper = recurso_app("ocr_dialogo.ps1")
+        if not helper.exists():
+            return []
+        try:
+            flags = 0
+            if os.name == "nt":
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            subprocess.run(
+                ["powershell", "-NoProfile", "-WindowStyle", "Hidden",
+                 "-ExecutionPolicy", "Bypass",
+                 "-File", str(helper), "-Path", path, "-Lines"],
+                capture_output=True, text=True, timeout=40,
+                creationflags=flags,
+            )
+            arq = Path(path + ".ocr.json")
+            if not arq.exists():
+                return []
+            dados = json.loads(arq.read_text(encoding="utf-8-sig", errors="replace"))
+        except Exception as exc:
+            self.log.warn(f"OCR das linhas falhou: {exc}")
+            return []
+        # ConvertTo-Json devolve objeto (nao lista) quando ha 1 item.
+        if isinstance(dados, dict):
+            dados = [dados]
+        out: list[dict] = []
+        for item in dados or []:
+            if not isinstance(item, dict):
+                continue
+            texto = " ".join(str(item.get("texto") or "").split())
+            if not texto:
+                continue
+            try:
+                out.append({
+                    "texto": texto,
+                    "x": int(item.get("x") or 0),
+                    "y": int(item.get("y") or 0),
+                    "w": int(item.get("w") or 0),
+                    "h": int(item.get("h") or 0),
+                })
+            except Exception:
+                continue
+        return out
+
     def _ocr_screenshot(self, path: str) -> str:
         """Le o texto do dialogo via OCR nativo do Windows (screenshot)."""
         if not path:
@@ -3541,10 +3984,18 @@ class ERP:
         if not helper.exists():
             return ""
         try:
+            # CREATE_NO_WINDOW: sem isso cada OCR abria uma janela de console
+            # do PowerShell. Na lista de empresas sao dezenas de chamadas, e
+            # varias janelas piscando assustam o operador.
+            flags = 0
+            if os.name == "nt":
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
             subprocess.run(
-                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                ["powershell", "-NoProfile", "-WindowStyle", "Hidden",
+                 "-ExecutionPolicy", "Bypass",
                  "-File", str(helper), "-Path", path],
                 capture_output=True, text=True, timeout=20,
+                creationflags=flags,
             )
             ocr_txt = Path(path + ".ocr.txt")
             if ocr_txt.exists():
@@ -3775,7 +4226,8 @@ class ERP:
                 self.log.warn(
                     f"Tentativa {i}/{tentativas} de abrir a tela falhou: {exc}"
                 )
-            time.sleep(1)
+            # Respiro curto entre tentativas (era 1 s fixo).
+            time.sleep(0.4 if i < tentativas else 0)
         raise ErroERP(
             f"Nao consegui manter a tela do Processamento ativa apos "
             f"{tentativas} tentativa(s). {ultimo}"
@@ -4056,7 +4508,7 @@ class ERP:
         if getattr(ctrl, "ProcessId", self.pid) != self.pid:
             raise ErroERP(f"Controle {descricao!r} nao pertence ao ERP (outra janela em foco).")
         ctrl.Click()
-        time.sleep(0.2)
+        time.sleep(0.08)
 
     def clicar_em(self, ctrl, x: int, y: int, descricao: str = "") -> None:
         self.tratar_dialogos()
@@ -4064,7 +4516,37 @@ class ERP:
         if getattr(ctrl, "ProcessId", self.pid) != self.pid:
             raise ErroERP(f"Controle {descricao!r} nao pertence ao ERP (outra janela em foco).")
         ctrl.Click(x, y)
-        time.sleep(0.2)
+        time.sleep(0.08)
+
+    def _esperar_ate(
+        self,
+        condicao: Callable[[], bool],
+        limite: float = 3.0,
+        inicial: float = 0.03,
+        maximo: float = 0.2,
+    ) -> bool:
+        """Espera uma condicao virar verdadeira, ate `limite` segundos.
+
+        Em vez de dormir um tempo fixo ("espera 0,8 s e segue"), consulta a
+        condicao em intervalos curtos (backoff de 30 ms ate 200 ms) e retorna
+        assim que ela acontece. Isso corta boa parte da lentidao percebida ao
+        preencher campos, sem perder robustez: se a condicao nunca ocorrer, o
+        tempo maximo continua o mesmo de antes.
+
+        Devolve True se a condicao foi satisfeita dentro do limite.
+        """
+        fim = time.time() + max(0.0, limite)
+        intervalo = max(0.005, inicial)
+        while True:
+            try:
+                if condicao():
+                    return True
+            except Exception:
+                pass
+            if time.time() >= fim:
+                return False
+            time.sleep(intervalo)
+            intervalo = min(maximo, intervalo * 1.4)
 
     # ---- filtros -------------------------------------------------------
     def _campo_data(self, form, aid: str):
@@ -4077,9 +4559,26 @@ class ERP:
         # Clica na esquerda do campo (secao do dia), vai para a primeira secao
         # e digita os 8 digitos. Clicar no centro cai na secao do ano e nao funciona.
         self.clicar_em(ctrl, 20, 10, "campo de data")
-        time.sleep(0.3)
-        auto.SendKeys("{Home}", waitTime=0.3)
-        auto.SendKeys(d.strftime("%d%m%Y"), interval=0.08, waitTime=0.4)
+        esperado = d
+        # Antes de digitar, espera o campo assumir o foco (curto): nao ha por
+        # que dormir um tempo fixo se o ERP ja esta pronto.
+        self._esperar_ate(
+            lambda: self.valor(ctrl) != "" or True, limite=0.05
+        )
+        auto.SendKeys("{Home}", waitTime=0.1)
+        auto.SendKeys(d.strftime("%d%m%Y"), interval=0.05, waitTime=0.15)
+        # Confirma que o campo realmente recebeu a data; se nao, tenta de novo
+        # uma vez (antes o codigo seguia cego e so falhava na conferencia).
+        if self._esperar_ate(
+            lambda: self._ler_data_ctrl(ctrl) == esperado, limite=0.6
+        ):
+            return
+        auto.SendKeys("{Home}", waitTime=0.1)
+        auto.SendKeys(d.strftime("%d%m%Y"), interval=0.05, waitTime=0.2)
+
+    def _ler_data_ctrl(self, ctrl) -> Optional[date]:
+        """Le a data direto de um controle ja localizado."""
+        return parse_long_date(self.valor(ctrl))
 
     def limpar_pesquisa(self, form) -> None:
         """Limpa o resultado da pesquisa anterior antes de trocar a data."""
@@ -4090,7 +4589,11 @@ class ERP:
         if not btn.IsEnabled:
             return
         self.clicar(btn, "Limpar Pesquisa")
-        time.sleep(1.0)
+        # Antes: sleep fixo de 1 s. Agora sai assim que o botao volta a ficar
+        # desabilitado (o ERP limpou o grid).
+        self._esperar_ate(
+            lambda: not btn.IsEnabled, limite=2.0, inicial=0.05, maximo=0.25
+        )
         self.log.info("Pesquisa anterior limpa.")
 
     def preencher_filtros(self, form, d: date, fim: Optional[date] = None) -> None:
@@ -4110,10 +4613,14 @@ class ERP:
         self.limpar_pesquisa(form)
         checar_aborto()
 
-        # Data Inicial; clicar na Data Final confirma o valor digitado
+        # Data Inicial; clicar na Data Final confirma o valor digitado.
+        # As esperas entre os campos sao "ate a condicao", nao tempo fixo:
+        # quando o ERP ja confirmou, o proximo passo comeca na hora.
         self._digitar_data(di, d)
         self.clicar_em(df, 20, 10, "Data Final")
-        time.sleep(0.4)
+        self._esperar_ate(
+            lambda: self._ler_data_ctrl(di) == d, limite=0.8
+        )
 
         # Data Final
         self._digitar_data(df, ate)
@@ -4121,10 +4628,20 @@ class ERP:
 
         # Clicar de novo na Data Inicial confirma o valor da Data Final
         self.clicar_em(di, 20, 10, "Data Inicial")
-        time.sleep(0.5)
+        self._esperar_ate(
+            lambda: self._ler_data_ctrl(df) == ate, limite=0.8
+        )
 
         # Situacao (se ja estiver correta, nao mexe)
         self.definir_situacao(form, self.cfg.situacao, self.cfg.situacao_indice)
+
+        # Empresa/filial escolhida no painel (vazio/None = todas).
+        try:
+            self.definir_empresa(form, self.cfg.empresa_atual)
+        except ErroERP:
+            raise
+        except Exception as exc:
+            raise ErroERP(f"Nao consegui aplicar a empresa no filtro: {exc}")
 
         # Confere os valores antes de pesquisar
         lido_i = self._ler_data(form, "dateEditInicial")
@@ -4140,7 +4657,674 @@ class ERP:
             f"Filtros preenchidos: {fmt_date(d)}"
             + (f" a {fmt_date(ate)}" if fim else "")
             + f" | situacao={self.cfg.situacao}"
+            + (
+                f" | empresa={self.cfg.empresa_atual.rotulo}"
+                if self.cfg.empresa_atual is not None
+                else ""
+            )
         )
+
+    # ---- empresas -------------------------------------------------------
+    def _campo_empresa(self, form):
+        """Localiza o combo "Empresa" da tela do Processamento.
+
+        O nome do AutomationId muda entre versoes do ERP, entao tentamos os
+        conhecidos e, por ultimo, procuramos pelo rotulo "Empresa" ao lado.
+        Devolve None quando nao encontra (o chamador cai no modo manual).
+        """
+        for aid in ("lookUpEditEmpresa", "cmbEmpresa", "comboBoxEmpresa",
+                    "lookUpEditEmpresas", "comboEmpresa"):
+            try:
+                c = form.ComboBoxControl(AutomationId=aid)
+                if c.Exists(0.2):
+                    return c
+            except Exception:
+                pass
+        # Fallback: qualquer combo cujo rotulo proximo contenha "Empresa".
+        try:
+            for c in self._combos(form):
+                rotulo = self._rotulo_de(form, c)
+                if "empresa" in norm_text(rotulo):
+                    return c
+        except Exception:
+            pass
+        return None
+
+    def _combos(self, form, max_depth: int = 8):
+        out = []
+
+        def walk(c, d):
+            if d > max_depth:
+                return
+            for ch in c.GetChildren():
+                try:
+                    if "ComboBox" in (ch.ControlTypeName or ""):
+                        out.append(ch)
+                    walk(ch, d + 1)
+                except Exception:
+                    pass
+
+        walk(form, 0)
+        return out
+
+    def _rotulo_de(self, form, ctrl) -> str:
+        """Texto do rotulo mais proximo a esquerda do controle."""
+        try:
+            r = ctrl.BoundingRectangle
+            melhor, dist = "", 10 ** 9
+            for ch in self._textos(form):
+                try:
+                    rr = ch.BoundingRectangle
+                    if rr.right > r.left + 5 or abs(rr.top - r.top) > 40:
+                        continue
+                    d = r.left - rr.right
+                    if 0 <= d < dist:
+                        nome = ch.Name or ""
+                        if nome.strip():
+                            melhor, dist = nome.strip(), d
+                except Exception:
+                    pass
+            return melhor
+        except Exception:
+            return ""
+
+    def _textos(self, form, max_depth: int = 8):
+        out = []
+
+        def walk(c, d):
+            if d > max_depth:
+                return
+            for ch in c.GetChildren():
+                try:
+                    if (ch.ControlTypeName or "") in (
+                        "TextControl", "LabelControl", "PaneControl"
+                    ):
+                        out.append(ch)
+                    walk(ch, d + 1)
+                except Exception:
+                    pass
+
+        walk(form, 0)
+        return out
+
+    def listar_empresas(self, form) -> tuple[list[dict], str]:
+        """Abre o combo de Empresa e le a lista. Devolve (empresas, aviso).
+
+        Cada empresa vira um dict com `codigo`, `nome`, `cnpj` e `texto` (a
+        linha inteira, como aparece no ERP).
+
+        Duas estrategias, porque o ERP varia:
+          1. UI Automation: percorre os itens do popup (funciona se o ERP
+             expuser ListItem/DataItem);
+          2. OCR: captura o popup e le linha a linha. O Adaptive Business
+             desenha a lista num painel WinForms que NAO expoe o texto dos
+             itens (confirmado no ERP real: a arvore para num PaneControl
+             vazio), entao o OCR e o caminho que realmente funciona.
+        """
+        campo = self._campo_empresa(form)
+        if campo is None:
+            return [], (
+                "Nao encontrei o campo Empresa nesta tela do ERP. "
+                "Abra a tela Processamento de DF-e em Lote e tente de novo."
+            )
+        self.exigir_foco()
+        try:
+            if self._popup_combo_aberto(form, campo):
+                auto.SendKeys("{Esc}")
+                time.sleep(0.3)
+            campo.Click()
+            time.sleep(1.2)
+        except Exception as exc:
+            return [], f"Nao consegui abrir a lista de empresas: {exc}"
+
+        empresas: list[dict] = []
+        try:
+            popup = self._popup_do_combo(form, campo)
+            if popup is not None:
+                empresas = self._empresas_por_uia(popup)
+                if not empresas:
+                    empresas = self._empresas_por_ocr(popup)
+        finally:
+            try:
+                auto.SendKeys("{Esc}")
+                time.sleep(0.3)
+            except Exception:
+                pass
+        if not empresas:
+            return [], (
+                "Abri a lista de empresas, mas nao consegui ler os itens. "
+                "Use o codigo manual no painel (ex.: 001)."
+            )
+        self.log.info(
+            f"Empresas encontradas no ERP: {len(empresas)} "
+            f"({', '.join(e['codigo'] for e in empresas[:8])}"
+            + ("..." if len(empresas) > 8 else "") + ")"
+        )
+        return empresas, ""
+
+    def _popup_do_combo(self, form, campo):
+        """Janela da lista aberta logo abaixo do combo."""
+        try:
+            r = campo.BoundingRectangle
+            for ch in self._win().GetChildren():
+                try:
+                    rr = ch.BoundingRectangle
+                    if (
+                        ch.ControlTypeName == "WindowControl"
+                        and rr.top >= r.bottom - 30
+                        and rr.left >= r.left - 20
+                        and (rr.bottom - rr.top) > 40
+                    ):
+                        return ch
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        return None
+
+    def _empresas_por_uia(self, popup) -> list[dict]:
+        """Le os itens quando o ERP os expoe via UI Automation."""
+        empresas: list[dict] = []
+        vistas: set[str] = set()
+        try:
+            itens = self._descendentes_tipo(
+                popup, ("DataItemControl", "ListItemControl", "TreeItemControl")
+            )
+        except Exception:
+            itens = []
+        for item in itens:
+            texto = self._linha_item(item)
+            info = self._interpretar_empresa(texto)
+            chave = info.get("codigo") or info.get("texto")
+            if not chave or chave in vistas:
+                continue
+            # Descarta cabecalho/linha sem nome util.
+            if not info.get("nome") and not info.get("codigo"):
+                continue
+            vistas.add(chave)
+            empresas.append(info)
+        return empresas
+
+    def _empresas_por_ocr(self, popup) -> list[dict]:
+        """Le a lista pela imagem do popup, rolando ate o fim.
+
+        O OCR do Windows agrupa por coluna quando recebe a imagem inteira, e o
+        ERP ainda desenha uma grade cujo separador vira "1" no texto. Por isso
+        lemos linha a linha. A lista tem barra de rolagem (podem ser dezenas de
+        empresas), entao rolamos e lemos de novo ate o conteudo parar de mudar.
+        """
+        try:
+            from PIL import Image, ImageGrab
+        except Exception as exc:
+            self.log.warn(f"PIL indisponivel para o OCR da lista: {exc}")
+            return []
+        try:
+            r = popup.BoundingRectangle
+        except Exception:
+            return []
+        pasta = LOG_DIR / "dialogos_erp"
+        pasta.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+        empresas: list[dict] = []
+        vistos: set[str] = set()
+        assinatura_anterior = None
+        # A lista abre já rolada até a empresa selecionada. Volta ao topo,
+        # senão as primeiras empresas nunca são lidas.
+        self._rolar_lista(r, para_cima=True)
+        for passo in range(_MAX_ROLAGENS_LISTA):
+            img = pasta / f"{stamp}_empresas_{passo}.png"
+            try:
+                ImageGrab.grab(bbox=(r.left, r.top, r.right, r.bottom)).save(img)
+            except Exception as exc:
+                self.log.warn(f"Nao consegui capturar a lista de empresas: {exc}")
+                break
+            novas = self._ler_linhas_da_imagem(img, pasta, stamp, passo)
+            # Assinatura = texto das linhas; se nao mudou, chegamos ao fim.
+            assinatura = tuple(
+                (e.get("codigo", ""), e.get("nome", "")) for e in novas
+            )
+            for info in novas:
+                chave = f"{info.get('codigo') or ''}|{info.get('nome') or ''}"
+                if chave.strip("|") == "" or chave in vistos:
+                    continue
+                vistos.add(chave)
+                empresas.append(info)
+            if not novas or assinatura == assinatura_anterior:
+                break
+            assinatura_anterior = assinatura
+            # Rola UM passo de roda por vez: a roda age onde esta o ponteiro e
+            # rolagens grandes pulavam linhas entre uma captura e outra.
+            if not self._rolar_lista(r, para_cima=False, vezes=1):
+                break
+        return empresas
+
+    def _rolar_lista(self, r, *, para_cima: bool, vezes: int = 15) -> bool:
+        """Rola a lista de empresas com a roda do mouse sobre o popup."""
+        try:
+            auto.SetCursorPos(r.left + 40, r.top + 40)
+            time.sleep(0.15)
+            if para_cima:
+                auto.WheelUp(wheelTimes=vezes)
+            else:
+                auto.WheelDown(wheelTimes=vezes)
+            time.sleep(0.6)
+            return True
+        except Exception:
+            return False
+
+    def _ler_linhas_da_imagem(
+        self, imagem, pasta: Path, stamp: str, passo: int
+    ) -> list[dict]:
+        """Le as linhas de uma captura da lista.
+
+        Usa UMA chamada de OCR para a imagem inteira (com as posicoes) e agrupa
+        os pedacos que estao na mesma altura, montando uma linha por empresa.
+        Antes era um OCR por linha: lento e abria uma janela de console cada.
+        """
+        try:
+            from PIL import Image
+        except Exception:
+            return []
+        itens = self._ocr_linhas(str(imagem))
+        if not itens:
+            return []
+        # Agrupa por altura (mesma linha da lista).
+        itens.sort(key=lambda i: (i["y"], i["x"]))
+        grupos: list[list[dict]] = []
+        for item in itens:
+            if not grupos:
+                grupos.append([item])
+                continue
+            grupo = grupos[-1]
+            centro_grupo = sum(
+                i["y"] + i["h"] / 2 for i in grupo
+            ) / len(grupo)
+            centro_item = item["y"] + item["h"] / 2
+            altura = max(i["h"] for i in grupo) or 1
+            if abs(centro_item - centro_grupo) <= altura * 0.6:
+                grupo.append(item)
+            else:
+                grupos.append([item])
+        linhas: list[dict] = []
+        for grupo in grupos:
+            grupo.sort(key=lambda i: i["x"])
+            texto = " ".join(i["texto"] for i in grupo)
+            info = self._interpretar_empresa(texto)
+            info["y"] = min(i["y"] for i in grupo)
+            info["h"] = max(i["h"] for i in grupo)
+            if not _linha_e_empresa(info):
+                # A captura pode pegar texto do formulario atras do popup
+                # ("Data Inicial", "Modelo de Doc. Fiscal"...).
+                continue
+            linhas.append(info)
+        return linhas
+
+    @staticmethod
+    def _faixas_de_texto(imagem, minimo_altura: int = 6) -> list[tuple[int, int]]:
+        """Faixas horizontais (y0, y1) da imagem que contem texto."""
+        try:
+            from PIL import Image
+            img = Image.open(imagem).convert("L")
+            larg, alt = img.size
+            px = img.load()
+        except Exception:
+            return []
+        faixas: list[tuple[int, int]] = []
+        inicio = None
+        for y in range(alt):
+            escuros = 0
+            for x in range(0, larg, 2):
+                if px[x, y] < 140:
+                    escuros += 1
+                    if escuros >= 3:
+                        break
+            tem_texto = escuros >= 3
+            if tem_texto and inicio is None:
+                inicio = y
+            elif not tem_texto and inicio is not None:
+                if y - inicio >= minimo_altura:
+                    faixas.append((inicio, y))
+                inicio = None
+        if inicio is not None and alt - inicio >= minimo_altura:
+            faixas.append((inicio, alt))
+        return faixas
+
+    def _popup_combo_aberto(self, form, campo) -> bool:
+        """True se ha uma janela de lista aberta logo abaixo do combo."""
+        try:
+            r = campo.BoundingRectangle
+            for ch in self._win().GetChildren():
+                try:
+                    rr = ch.BoundingRectangle
+                    if (
+                        ch.ControlTypeName == "WindowControl"
+                        and rr.top >= r.bottom - 5
+                        and rr.left >= r.left - 10
+                        and (rr.bottom - rr.top) > 40
+                    ):
+                        return True
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        return False
+
+    def _itens_popup(self, form, campo):
+        """Itens da lista aberta (versao antiga, mantida por compatibilidade)."""
+        try:
+            popup = self._popup_do_combo(form, campo)
+            if popup is None:
+                return []
+            return self._descendentes_tipo(
+                popup, ("DataItemControl", "ListItemControl", "TreeItemControl")
+            )
+        except Exception:
+            return []
+
+    def _descendentes_tipo(self, ctrl, tipos, max_depth: int = 8):
+        out = []
+
+        def walk(c, d):
+            if d > max_depth:
+                return
+            for ch in c.GetChildren():
+                try:
+                    if (ch.ControlTypeName or "") in tipos:
+                        out.append(ch)
+                except Exception:
+                    pass
+                walk(ch, d + 1)
+
+        walk(ctrl, 0)
+        return out
+
+    def _linha_item(self, item) -> str:
+        """Texto de uma linha da lista (concatena as celulas)."""
+        partes: list[str] = []
+        try:
+            nome = (item.Name or "").strip()
+            if nome:
+                partes.append(nome)
+        except Exception:
+            pass
+        try:
+            for ch in item.GetChildren():
+                try:
+                    nome = (ch.Name or "").strip()
+                    if nome and nome not in partes:
+                        partes.append(nome)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        return " | ".join(partes)
+
+    def _interpretar_empresa(self, texto: str) -> dict:
+        """Separa nome / codigo / CNPJ de uma linha da lista do ERP.
+
+        Aceita dois formatos:
+          - colunas do UI Automation: "POSTO VILAR | 001 | 15062410000134 | SANTA BRIGIDA"
+          - linha do OCR (sem separador): "POSTO VILAR 001 15062410000134 SANTA BRIGIDA"
+        """
+        limpo = " ".join(str(texto or "").split())
+        if not limpo:
+            return {"texto": "", "codigo": "", "nome": "", "cnpj": ""}
+        cnpj = ""
+        # Pega os 14 digitos do CNPJ mesmo quando o OCR cola os vizinhos
+        # ("122329170001091" -> "12232917000109").
+        m = re.search(r"(\d{14})", limpo)
+        if m:
+            cnpj = m.group(1)
+        codigo = ""
+        # O codigo fica entre o nome e o CNPJ (NOME | CODIGO | CNPJ | CIDADE).
+        # O OCR cola ruido da linha separadora da grade no fim do numero
+        # ("002" vira "0021", "014" vira "0141"), por isso o codigo real e o
+        # comeco do numero, nao o fim. O ERP usa codigos de 1 a 4 digitos.
+        antes = limpo.split(cnpj)[0] if cnpj else limpo
+        achados = list(re.finditer(r"(?<![\d./-])(\d{1,5})(?![\d./-])", antes))
+        if achados:
+            ultimo = achados[-1]
+            bruto = ultimo.group(1)
+            nome = antes[:ultimo.start()]
+            if len(bruto) <= 3:
+                codigo = bruto
+            elif len(bruto) == 5 and bruto.startswith("00"):
+                codigo = bruto[:3]      # "0021"/"0141": ruido colado no fim
+            elif len(bruto) == 4 and bruto.startswith("0"):
+                # "0021"/"0141" (OCR colou o "1" da linha da grade).
+                codigo = bruto[:3]
+            elif len(bruto) == 4:
+                codigo = bruto          # ex.: 1001? mantem o de 4 digitos
+            else:
+                # 5+ digitos: ruido no meio; os 3 primeiros sao o codigo.
+                codigo = bruto[:3]
+        else:
+            nome = antes.strip(" -|") or limpo
+        codigo = re.sub(r"\D", "", codigo)
+        if codigo.isdigit() and len(codigo) < 3:
+            codigo = codigo.zfill(3)
+        # Nome: tira ruido de separador/aspas nas pontas.
+        nome = re.sub(r"\s*[|]\s*", " ", nome)
+        nome = nome.strip(" -|'`\"[]{}")
+        return {
+            "texto": limpo,
+            "codigo": codigo,
+            "nome": nome or limpo,
+            "cnpj": cnpj,
+        }
+
+    def definir_empresa(self, form, empresa: Optional["Empresa"]) -> None:
+        """Deixa a empresa escolhida selecionada no filtro do ERP.
+
+        `empresa=None` significa "todas": limpa o filtro, para nao herdar a
+        empresa de uma rodada anterior.
+
+        A selecao e por COORDENADA dentro da lista: no ERP real, digitar o
+        codigo no combo e dar Enter nao aplica a escolha (o combo exige o
+        clique no item). A lista e lida pela mesma rotina do OCR, entao o
+        indice de cada linha e conhecido.
+        """
+        campo = self._campo_empresa(form)
+        if empresa is None or not empresa.codigo:
+            if campo is None:
+                return
+            if not self.valor(campo):
+                return
+            self.log.info("Limpando o filtro de Empresa (todas as empresas).")
+            # O combo DevExpress tem um botao "Delete" proprio (o X ao lado);
+            # Ctrl+A/Delete no texto NAO limpa o filtro aplicado.
+            try:
+                for ch in campo.GetChildren():
+                    try:
+                        if (ch.ControlTypeName == "ButtonControl"
+                                and "delete" in norm_text(ch.Name or "")):
+                            self.exigir_foco()
+                            ch.Click()
+                            break
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            if self._esperar_ate(
+                lambda: not self.valor(campo), limite=0.8, inicial=0.04
+            ):
+                return
+            for _ in range(3):
+                self.exigir_foco()
+                try:
+                    campo.Click()
+                    auto.SendKeys("{Ctrl}{A}", waitTime=0.05)
+                    auto.SendKeys("{Delete}", waitTime=0.05)
+                    auto.SendKeys("{Enter}", waitTime=0.1)
+                except Exception:
+                    pass
+                if self._esperar_ate(
+                    lambda: not self.valor(campo), limite=0.8, inicial=0.05
+                ):
+                    return
+            self.log.warn(
+                "Nao consegui limpar o filtro de Empresa; confira no ERP."
+            )
+            return
+        if campo is None:
+            raise ErroERP(
+                "Nao encontrei o campo Empresa na tela do ERP. "
+                "Selecione a empresa manualmente antes de continuar."
+            )
+        if _empresa_confere(self.valor(campo), empresa):
+            self.log.info(f"Empresa ja selecionada: {empresa.rotulo}")
+            return
+
+        for tentativa in range(1, 4):
+            checar_aborto()
+            self.exigir_foco()
+            try:
+                if self._popup_combo_aberto(form, campo):
+                    auto.SendKeys("{Esc}")
+                alvo = self._indice_empresa_na_lista(form, campo, empresa)
+                if alvo is None:
+                    raise ErroERP(
+                        f"Nao consegui localizar a empresa {empresa.rotulo} na "
+                        "lista do ERP. Selecione-a manualmente no campo Empresa "
+                        "e rode de novo (ou escolha \"Todas as empresas\")."
+                    )
+                self._clicar_linha_da_lista(form, campo, alvo)
+                # Confirma a escolha pelo valor do campo, sem dormir fixo.
+                self._esperar_ate(
+                    lambda: _empresa_confere(self.valor(campo), empresa),
+                    limite=1.5, inicial=0.05, maximo=0.25,
+                )
+            except ErroERP:
+                raise
+            except Exception as exc:
+                self.log.warn(
+                    f"Tentativa {tentativa} de escolher empresa: {exc}"
+                )
+                continue
+            lido = self.valor(campo)
+            if _empresa_confere(lido, empresa):
+                self.log.info(f"Empresa selecionada: {empresa.rotulo}")
+                return
+            self.log.warn(
+                f"Tentativa {tentativa}: Empresa ficou {lido!r}, "
+                f"esperado {empresa.rotulo!r}."
+            )
+        raise ErroERP(
+            f"Nao consegui selecionar a empresa {empresa.rotulo} no ERP. "
+            "Confira se ela aparece na lista e selecione manualmente."
+        )
+
+    def _indice_empresa_na_lista(
+        self, form, campo, empresa: "Empresa"
+    ) -> Optional[tuple[int, int]]:
+        """Descobre a linha da empresa e em que rolagem ela aparece.
+
+        Devolve (indice_na_tela, rolagens_ate_ela) ou None. A lista tem barra
+        de rolagem, entao a empresa pode estar fora da primeira tela.
+        """
+        if not self._popup_combo_aberto(form, campo):
+            campo.Click()
+            time.sleep(1.2)
+        popup = self._popup_do_combo(form, campo)
+        if popup is None:
+            return None
+        try:
+            r = popup.BoundingRectangle
+            from PIL import Image, ImageGrab
+        except Exception:
+            return None
+        pasta = LOG_DIR / "dialogos_erp"
+        pasta.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        # Volta ao topo de forma DETERMINISTICA. A roda do mouse depende da
+        # posicao anterior e as vezes "cola" no fim da lista; Home na lista
+        # sempre leva a primeira empresa.
+        self._topo_da_lista(r)
+        for rolagem in range(_MAX_ROLAGENS_LISTA):
+            img = pasta / f"{stamp}_busca_{rolagem}.png"
+            try:
+                ImageGrab.grab(bbox=(r.left, r.top, r.right, r.bottom)).save(img)
+            except Exception:
+                return None
+            linhas = self._ler_linhas_da_imagem(img, pasta, stamp, rolagem)
+            for indice, info in enumerate(linhas):
+                # Compara pelo codigo+nome: o `texto` inclui a cidade, o que
+                # atrapalha a conferência.
+                alvo = f"{info.get('codigo', '')} {info.get('nome', '')}".strip()
+                if _empresa_confere(alvo, empresa):
+                    # Guarda a posicao vertical lida pelo OCR: o clique usa
+                    # essa coordenada em vez de redetectar as faixas.
+                    return indice, rolagem, int(info.get("y") or -1)
+            if not linhas or not self._rolar_lista(r, para_cima=False, vezes=1):
+                break
+        return None
+
+    def _topo_da_lista(self, r) -> None:
+        """Leva a lista aberta para a primeira linha (roda do mouse).
+
+        Nao usa Home/End: no combo DevExpress essas teclas podem mover a
+        selecao em vez de rolar, e a roda com o ponteiro sobre o popup ja se
+        mostrou confiavel na leitura completa da lista.
+        """
+        try:
+            auto.SetCursorPos(r.left + 40, r.top + 40)
+            time.sleep(0.15)
+            auto.WheelUp(wheelTimes=20)
+            time.sleep(0.5)
+        except Exception:
+            pass
+
+    def _clicar_linha_da_lista(
+        self, form, campo, alvo: tuple[int, int, int]
+    ) -> None:
+        """Abre a lista, rola ate a tela certa e clica na linha.
+
+        `alvo` = (indice, rolagens, y_lido). O `y_lido` vem do OCR da busca e e
+        o mais confiavel: clicar nele e a mesma linha que foi conferida.
+        """
+        indice, rolagens, y_lido = alvo
+        if not self._popup_combo_aberto(form, campo):
+            campo.Click()
+            # Espera o popup aparecer em vez de dormir 1,2 s fixos.
+            self._esperar_ate(
+                lambda: self._popup_do_combo(form, campo) is not None,
+                limite=2.0, inicial=0.05, maximo=0.2,
+            )
+        popup = self._popup_do_combo(form, campo)
+        if popup is None:
+            raise ErroERP("A lista de empresas nao esta aberta.")
+        try:
+            from PIL import Image, ImageGrab
+        except Exception as exc:
+            raise ErroERP(f"PIL indisponivel para clicar na lista: {exc}")
+        r = popup.BoundingRectangle
+        pasta = LOG_DIR / "dialogos_erp"
+        pasta.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        # Mesmo caminho da busca: topo, depois desce `rolagens` vezes.
+        self._topo_da_lista(r)
+        for _ in range(rolagens):
+            if not self._rolar_lista(r, para_cima=False, vezes=1):
+                break
+        img = pasta / f"{stamp}_clique.png"
+        ImageGrab.grab(bbox=(r.left, r.top, r.right, r.bottom)).save(img)
+        # Rele a tela para clicar na posicao do OCR atual (a rolagem pode ter
+        # parado em um ponto ligeiramente diferente).
+        linhas = self._ler_linhas_da_imagem(img, pasta, stamp, 0)
+        y_clique = -1
+        if indice < len(linhas):
+            y_clique = int(linhas[indice].get("y") or -1)
+        if y_clique < 0:
+            faixas = self._faixas_de_texto(img)
+            if indice >= len(faixas):
+                raise ErroERP(
+                    f"A lista mostrou {len(faixas)} linha(s) na tela; "
+                    f"a empresa estava na linha {indice + 1}."
+                )
+            y0, y1 = faixas[indice]
+            y_clique = (y0 + y1) // 2
+        auto.Click(r.left + 20, r.top + y_clique)
 
     def _popup_situacao_aberto(self, form) -> bool:
         """O dropdown do DevExpress e uma janela filha logo abaixo do combo."""
@@ -4175,22 +5359,33 @@ class ERP:
             self.exigir_foco()
             if self._popup_situacao_aberto(form):
                 auto.SendKeys("{Esc}")
-                time.sleep(0.4)
+                # Sai do popup assim que ele sumir (era 0,4 s fixo).
+                self._esperar_ate(
+                    lambda: not self._popup_situacao_aberto(form),
+                    limite=0.6, inicial=0.03,
+                )
             sit.Click()
-            time.sleep(0.8)
-            if not self._popup_situacao_aberto(form):
+            # Espera o popup ABRIR em vez de dormir 0,8 s.
+            if not self._esperar_ate(
+                lambda: self._popup_situacao_aberto(form),
+                limite=1.2, inicial=0.04, maximo=0.15,
+            ):
                 sit.Click()
-                time.sleep(0.8)
-            auto.SendKeys("{Home}")
-            time.sleep(0.25)
+                self._esperar_ate(
+                    lambda: self._popup_situacao_aberto(form),
+                    limite=1.2, inicial=0.04, maximo=0.15,
+                )
+            auto.SendKeys("{Home}", waitTime=0.08)
             for _ in range(indice):
-                auto.SendKeys("{Down}")
-                time.sleep(0.1)
-            auto.SendKeys("{Enter}")
-            time.sleep(0.8)
-            atual = self.valor(sit)
-            if norm_text(atual) == norm_text(nome):
+                auto.SendKeys("{Down}", waitTime=0.04)
+            auto.SendKeys("{Enter}", waitTime=0.1)
+            # Confirma a escolha em vez de dormir 0,8 s.
+            if self._esperar_ate(
+                lambda: norm_text(self.valor(sit)) == norm_text(nome),
+                limite=1.5, inicial=0.05, maximo=0.25,
+            ):
                 return
+            atual = self.valor(sit)
             self.log.warn(f"Tentativa {tentativa}: Situacao ficou {atual!r}.")
         raise ErroERP(
             f"Nao consegui selecionar a Situacao '{nome}'. "
@@ -4241,16 +5436,15 @@ class ERP:
     def _pesquisa_terminou(self, form) -> bool:
         """True quando o ERP ja terminou de pesquisar/carregar o grid.
 
-        O `espera_pesquisa` fixo (2,5 s) e suficiente para um dia, mas quando a
-        pesquisa pega um periodo grande o ERP pode levar minutos. Antes a gente
-        seguia em frente depois do sleep e podia ler 0 registros de um grid que
-        ainda estava carregando (foi o que descartou dias como SEM REGISTROS).
-        Aqui a gente espera de verdade, com limite.
+        O `espera_pesquisa` e um tempo MINIMO de respiro, nao um sleep cego:
+        enquanto os indicadores do ERP disserem que a consulta roda, continua
+        esperando (ate `timeout_pesquisa`). Quando o ERP ja terminou, volta na
+        hora — antes dormia os 2,5 s inteiros mesmo com a pesquisa pronta.
         """
         try:
             # "Pesquisar" fica desabilitado enquanto a consulta roda no ERP.
             btn = form.ButtonControl(AutomationId="btnPesquisar")
-            if btn.Exists(0.3) and not btn.IsEnabled:
+            if btn.Exists(0.2) and not btn.IsEnabled:
                 return False
         except Exception:
             pass
@@ -4266,7 +5460,7 @@ class ERP:
         """True quando o 'Abortar Processamento' esta habilitado (ERP ocupado)."""
         try:
             ab = form.ButtonControl(AutomationId="btnAbortar")
-            return bool(ab.Exists(0.25) and ab.IsEnabled)
+            return bool(ab.Exists(0.15) and ab.IsEnabled)
         except Exception:
             return False
 
@@ -4280,14 +5474,17 @@ class ERP:
         inicio = time.time()
         espera = max(0.0, float(self.cfg.espera_pesquisa))
         limite = max(espera, float(getattr(self.cfg, "timeout_pesquisa", 600) or 600))
-        time.sleep(espera)
         ultimo_aviso = inicio
-        # Primeiro olha logo: em pesquisa de um dia o ERP normalmente ja
-        # terminou nesse instante, e nao vale a pena esperar o proximo ciclo.
-        intervalo = 0.35
+        # Antes: dormia `espera_pesquisa` inteiro (2,5 s) antes da primeira
+        # leitura, mesmo com a pesquisa ja concluida (caso de um dia so). Agora
+        # consulta de imediato e respeita a espera apenas como tempo MINIMO
+        # enquanto os indicadores disserem que ainda esta processando.
+        # Na pratica: um dia pronto sai em ~0,3 s em vez de 2,5 s.
+        intervalo = 0.15
         while time.time() - inicio < limite:
             checar_aborto()
-            if self._pesquisa_terminou(form):
+            terminou = self._pesquisa_terminou(form)
+            if terminou and time.time() - inicio >= min(espera, 0.6):
                 decorrido = time.time() - inicio
                 if decorrido > espera + 5:
                     self.log.info(
@@ -4300,7 +5497,7 @@ class ERP:
                 ultimo_aviso = agora
             time.sleep(intervalo)
             # depois do primeiro ciclo, afrouxa (nao precisa ser tao agressivo)
-            intervalo = min(1.0, intervalo + 0.15)
+            intervalo = min(0.9, intervalo + 0.12)
         msg = (
             f"a pesquisa no ERP nao terminou em {human_duration(limite)} "
             "(periodo grande demais ou ERP travado)"
@@ -4642,14 +5839,23 @@ class ERP:
                 # 2) teclado: Home, Shift+End, Delete e digita
                 if not definiu:
                     edit.Click()
-                    time.sleep(0.35)
-                    auto.SendKeys("{Home}", waitTime=0.2)
-                    auto.SendKeys("{Shift}{End}", waitTime=0.2)   # seleciona tudo
-                    auto.SendKeys("{Delete}", waitTime=0.2)  # limpa
+                    auto.SendKeys("{Home}", waitTime=0.08)
+                    auto.SendKeys("{Shift}{End}", waitTime=0.08)   # seleciona tudo
+                    auto.SendKeys("{Delete}", waitTime=0.08)  # limpa
                     self.digitar_texto(str(pasta))
-                    time.sleep(0.4)
-                auto.SendKeys("{Enter}", waitTime=1.0)
-                time.sleep(0.8)
+                    # Confirma pelo valor do campo, sem sleep fixo.
+                    self._esperar_ate(
+                        lambda: alvo in norm_text(self.valor(edit)),
+                        limite=1.0, inicial=0.04, maximo=0.2,
+                    )
+                auto.SendKeys("{Enter}", waitTime=0.3)
+                # Espera o dialogo fechar em vez de dormir 0,8 s.
+                self._esperar_ate(
+                    lambda: not auto.ControlFromHandle(
+                        int(dlg.NativeWindowHandle)
+                    ).Exists(0.1),
+                    limite=2.0, inicial=0.06, maximo=0.3,
+                )
                 self.log.info(f"Pasta informada no dialogo: {pasta}")
             else:
                 self.log.info(f"Seletor ja esta na pasta: {pasta}")
@@ -5198,7 +6404,7 @@ def processar_dia(
         r.duracao = time.time() - t0
         return r
 
-    manifest = Manifesto.para(cfg.base, d, cfg.situacao)
+    manifest = Manifesto.para(cfg.base, d, cfg.situacao, cfg.sufixo_empresa())
     # Recuperacao sem tocar no ERP: manifesto ja completo de uma execucao anterior.
     if not forcar and not teste:
         marcados_man = safe_int(manifest.data.get("marcados"))
@@ -5645,6 +6851,9 @@ def montar_blocos(dias: list[date], modo: str) -> list[Bloco]:
 
 def pasta_staging_bloco(cfg: "Config", bloco: Bloco) -> Path:
     nome = f"bloco_{bloco.inicio:%Y-%m-%d}_{bloco.fim:%Y-%m-%d}"
+    empresa = cfg.sufixo_empresa() if hasattr(cfg, "sufixo_empresa") else ""
+    if empresa:
+        nome += f"_{empresa}"
     return cfg.staging_root / nome
 
 
@@ -5702,6 +6911,85 @@ def bloco_sem_registros_confiavel(
     # SEM REGISTROS por engano.
     provar_erp_responde(erp, cfg, form, bloco.inicio, log, estado)
     return True
+
+
+def _linha_e_empresa(info: dict) -> bool:
+    """True quando a linha lida parece mesmo uma empresa da lista do ERP.
+
+    A captura de tela do popup pode incluir pedacos do formulario atras dele
+    ("01/12/2026", "Modelo de Doc. Fiscal Numero Cliente Empresa..."), que o
+    OCR devolve como se fossem linhas da lista. Regras para aceitar:
+
+      - precisa de um codigo de 1 a 4 digitos;
+      - o nome precisa ter pelo menos 3 letras e nao pode ser um rotulo do
+        proprio formulario;
+      - nao pode ser uma data/label solto.
+    """
+    codigo = str(info.get("codigo") or "")
+    nome = str(info.get("nome") or "").strip()
+    if not codigo or not codigo.isdigit() or not (1 <= len(codigo) <= 4):
+        return False
+    letras = re.sub(r"[^A-Za-z]", "", nome)
+    if len(letras) < 3:
+        return False
+    nl = norm_text(nome)
+    # Rotulos/vizinhos do formulario que ja apareceram em capturas reais.
+    lixo = (
+        "data inicial", "data final", "modelo de doc", "modelo doc",
+        "numero cliente", "cliente empresa", "situacao", "empresa",
+        "marcado", "cadastro", "todos", "selecione",
+    )
+    if any(x in nl for x in lixo) and len(letras) < 24:
+        return False
+    # Data solta tipo "01/12/2026".
+    if re.fullmatch(r"[\d/.\-]+", nome):
+        return False
+    return True
+
+
+def _empresa_confere(lido: str, empresa: Optional["Empresa"]) -> bool:
+    """True quando o texto lido do combo corresponde a empresa desejada.
+
+    A comparacao NAO pode ser "substring" nos digitos: o codigo "1" casaria com
+    o CNPJ "15062410000134" e um codigo errado ("999") passaria como certo.
+    Aqui comparamos campo a campo, exigindo o codigo inteiro igual.
+    """
+    texto = " ".join(str(lido or "").split())
+    if not texto or empresa is None:
+        return False
+    campos = [c.strip() for c in re.split(r"\s*\|\s*", texto) if c.strip()]
+    if not campos:
+        return False
+    nome = norm_text(empresa.nome or "")
+    texto_norm = norm_text(texto)
+    # O combo, depois de escolher, mostra SO o nome (ex.: "POSTO VILAR").
+    # Nesse caso a comparacao tem que ser exatamente o nome.
+    if nome and texto_norm == nome:
+        return True
+    alvo = str(empresa.codigo or "").strip().lstrip("0") or ""
+    # 1) Codigo exato em um dos campos (comparando numero a numero).
+    for campo in campos:
+        if not re.fullmatch(r"[\d.\-/\s]+", campo):
+            continue
+        digitos = re.sub(r"\D", "", campo)
+        if not digitos:
+            continue
+        num = digitos.lstrip("0") or "0"
+        if alvo and num == alvo:
+            return True
+    # 2) Nome exato (ou contido, quando o combo mostra nome + codigo).
+    nome = norm_text(empresa.nome or "")
+    texto_norm = norm_text(texto)
+    if nome and len(nome) >= 3 and nome in texto_norm:
+        # Evita "POSTO VILAR" casar com "POSTO VILAR 2".
+        resto = texto_norm.split(nome, 1)[1]
+        if not re.match(r"\s*\d", resto.strip()):
+            return True
+    # 3) CNPJ completo.
+    cnpj = re.sub(r"\D", "", empresa.cnpj or "")
+    if cnpj and len(cnpj) == 14 and cnpj in re.sub(r"\D", "", texto):
+        return True
+    return False
 
 
 def _dia_ainda_pendente(trabalho: Optional["Trabalho"], d: date) -> bool:
@@ -5835,7 +7123,7 @@ def executar_lote_paralelo(
                 mensagem="ja conferido: nenhum registro no dia",
             ), False
         stg = pasta_staging(cfg, d)
-        man = Manifesto.para(cfg.base, d, cfg.situacao)
+        man = Manifesto.para(cfg.base, d, cfg.situacao, cfg.sufixo_empresa())
         marc_man = safe_int(man.data.get("marcados"))
         if stg.exists():
             semear_manifesto(man, stg, marc_man, log)
@@ -6151,7 +7439,7 @@ def executar_lote_paralelo(
                 stg = pasta_staging(cfg, bloco.inicio)
                 stg.mkdir(parents=True, exist_ok=True)
                 p.staging = stg
-                p.manifest = Manifesto.para(cfg.base, bloco.inicio, cfg.situacao)
+                p.manifest = Manifesto.para(cfg.base, bloco.inicio, cfg.situacao, cfg.sufixo_empresa())
                 p.manifest.data["marcados"] = marcados
                 semear_manifesto(p.manifest, stg, marcados, log)
                 total = p.manifest.validar(stg, log, cfg.validar_xml)
@@ -6308,7 +7596,7 @@ def executar_lote_paralelo(
                     log.warn(
                         f"[aba{p.indice + 1}] nao consegui mover {rel}: {exc}"
                     )
-            man = Manifesto.para(cfg.base, d, cfg.situacao)
+            man = Manifesto.para(cfg.base, d, cfg.situacao, cfg.sufixo_empresa())
             esperado = p.contagem_dias.get(d)
             marcados_dia = int(esperado) if esperado is not None else len(rels)
             if rels:
@@ -7543,7 +8831,9 @@ def menu(cfg: Config, erp: ERP, plan: Optional[Planilha], estado: Estado, log: L
             if fim < inicio:
                 print("A data final e menor que a inicial.")
                 continue
-            nome = Trabalho.nome_arquivo(cfg.base, inicio, fim)
+            nome = Trabalho.nome_arquivo(
+                cfg.base, inicio, fim, cfg.nome_empresa()
+            )
             path = TRABALHOS_DIR / nome
             if path.exists():
                 t = Trabalho.carregar(path)
@@ -7556,15 +8846,16 @@ def menu(cfg: Config, erp: ERP, plan: Optional[Planilha], estado: Estado, log: L
                 else:
                     if not perguntar_sim("Criar um NOVO trabalho para o mesmo periodo?", False):
                         continue
-                    sufixo = "novo_" + datetime.now().strftime("%Y%m%d_%H%M%S")
                     trabalho = Trabalho.criar(
                         cfg.base, inicio, fim, cfg.pasta_xml, plan, estado,
-                        False, sufixo,
+                        False, "",
+                        cfg.empresa, cfg.nome_empresa(),
                     )
                     print("Novo trabalho:", trabalho.json_path)
             else:
                 trabalho = Trabalho.criar(
-                    cfg.base, inicio, fim, cfg.pasta_xml, plan, estado, False
+                    cfg.base, inicio, fim, cfg.pasta_xml, plan, estado,
+                    False, '', cfg.empresa, cfg.nome_empresa(),
                 )
                 print("Trabalho criado:", trabalho.json_path)
                 print("Cada dia e uma linha no JSON; o final tem a exportacao mensal.")
@@ -7894,7 +9185,7 @@ def _diag_trabalhos() -> tuple[list[str], list[tuple[str, str, str]]]:
     resumo: list[tuple[str, str, str]] = []
     try:
         arquivos = sorted(
-            TRABALHOS_DIR.glob("trabalho_*.json"),
+            Trabalho.arquivos(),
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
@@ -8001,7 +9292,7 @@ def coletar_diagnostico(
             _diag_arquivo(zf, PROGRESS_PATH, "progresso.json", incluidos)
 
             # Trabalhos (fonte da verdade)
-            for path in sorted(TRABALHOS_DIR.glob("trabalho_*.json")):
+            for path in sorted(Trabalho.arquivos()):
                 _diag_arquivo(zf, path, f"trabalhos/{path.name}", incluidos,
                               max_bytes=8 * 1024 * 1024)
 
@@ -8214,9 +9505,12 @@ def instalar_captura_global(log: Log) -> None:
 # Conferencia do acervo (somente leitura)
 # ---------------------------------------------------------------------------
 
-def manifesto_path(base: str, d: date) -> Path:
+def manifesto_path(base: str, d: date, empresa: str = "") -> Path:
     slug = re.sub(r"[^0-9A-Za-z_-]+", "_", base or "base")
-    return MANIFESTOS_DIR / f"{slug}_{d:%Y-%m-%d}.json"
+    extra = ""
+    if empresa:
+        extra = "_" + re.sub(r"[^0-9A-Za-z_-]+", "_", empresa)
+    return MANIFESTOS_DIR / f"{slug}{extra}_{d:%Y-%m-%d}.json"
 
 
 def _dias_com_xml_no_mes(
@@ -8626,6 +9920,13 @@ def auditar_acervo(
     base = str(
         (trabalho.data.get("base") if trabalho is not None else "") or cfg.base
     )
+    # Manifestos sao por trabalho: usam a empresa gravada nele (ou a escolhida).
+    # Aqui `empresa` e sempre o SLUG ("emp001"), que e o que compoe o nome do
+    # arquivo do manifesto.
+    empresa = Empresa.slug_de(str(
+        (trabalho.data.get("empresa") if trabalho is not None else "")
+        or cfg.sufixo_empresa()
+    ))
     # A pasta gravada no trabalho pode ser de outra maquina (usuario antigo).
     # `pasta_do_trabalho` corrige C:\Users\Outro\... e cai para o config.json
     # quando o caminho original nao existe, em vez de acusar todos os dias como
@@ -8684,7 +9985,7 @@ def auditar_acervo(
                 d = date.fromisoformat(iso)
             except ValueError:
                 continue
-            mp = manifesto_path(base, d)
+            mp = manifesto_path(base, d, empresa)
             if not mp.exists():
                 a = AuditoriaDia(
                     data=d,
@@ -8729,7 +10030,8 @@ def auditar_acervo(
                         "XML desse dia no acervo."
                     )
     else:
-        for mp in sorted(MANIFESTOS_DIR.glob(f"{slug}_*.json")):
+        padrao = f"{slug}_{empresa}_*.json" if empresa else f"{slug}_*.json"
+        for mp in sorted(MANIFESTOS_DIR.glob(padrao)):
             try:
                 dados = json.loads(mp.read_text(encoding="utf-8"))
                 d = date.fromisoformat(str(dados.get("data") or ""))
@@ -8789,7 +10091,8 @@ def auditar_acervo(
         # Arquivos no acervo que nao estao em manifesto nenhum.
         if checar_extras:
             todos: set[str] = set()
-            for mp in MANIFESTOS_DIR.glob(f"{slug}_*.json"):
+            padrao = f"{slug}_{empresa}_*.json" if empresa else f"{slug}_*.json"
+            for mp in MANIFESTOS_DIR.glob(padrao):
                 try:
                     dados = json.loads(mp.read_text(encoding="utf-8"))
                 except Exception:
@@ -8922,6 +10225,11 @@ def detectar_sem_registros_suspeitos(
     # 576 arquivos ficar de fora da lista).
     base = str(trabalho.data.get("base") or cfg.base or "")
     situacao = str(cfg.situacao or "")
+    # A empresa tambem vem do TRABALHO: os manifestos e o staging daquele
+    # trabalho foram gravados com o sufixo dela (slug: "emp001").
+    empresa = Empresa.slug_de(str(
+        trabalho.data.get("empresa") or cfg.sufixo_empresa() or ""
+    ))
     # Mesma pasta de staging que o download usa para este trabalho.
     cfg_trab = cfg
     if str(cfg.base or "") != base:
@@ -8962,7 +10270,7 @@ def detectar_sem_registros_suspeitos(
         # registros). Vale para SEM REGISTROS (zero falso) e para FALHA (o dia
         # tinha registros e o save foi interrompido no meio).
         try:
-            man = Manifesto.para(base, d, situacao)
+            man = Manifesto.para(base, d, situacao, empresa)
             docs = safe_int(man.data.get("marcados"))
             total_man = len(man.data.get("arquivos") or [])
             if docs > 0:
@@ -9780,6 +11088,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                         help="com --modo-trabalho: segundos do aviso (padrao 60)")
     parser.add_argument("--bloco", dest="bloco",
                         help="bloco de download: dia, 7, 15 ou mes")
+    parser.add_argument("--empresa", help="codigo da empresa/filial (ex.: 001); vazio = todas")
+    parser.add_argument("--listar-empresas", action="store_true", dest="listar_empresas",
+                        help="abre a tela do ERP e lista as empresas disponiveis")
     parser.add_argument("--log-detalhado", action="store_true", dest="log_detalhado",
                         help="grava todos os detalhes no log (padrao)")
     parser.add_argument("--log-resumido", action="store_true", dest="log_resumido",
@@ -9789,6 +11100,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     cfg = Config.load()
     if args.base:
         cfg.base = args.base
+    if args.empresa is not None:
+        # "" desliga o filtro (todas as empresas da instancia).
+        cfg.empresa = str(args.empresa).strip()
     if args.pasta:
         cfg.pasta_xml = Path(args.pasta)
     if args.situacao:
@@ -9826,6 +11140,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             planilha_existe = False
         print(json.dumps({
             "base": cfg.base,
+            "empresa": cfg.sufixo_empresa(),
+            "empresas": cfg.empresas,
             "pasta_xml": str(cfg.pasta_xml),
             "situacao": cfg.situacao,
             "situacao_indice": cfg.situacao_indice,
@@ -9856,6 +11172,42 @@ def main(argv: Optional[list[str]] = None) -> int:
             "elevado": bool(ctypes.windll.shell32.IsUserAnAdmin()),
         }, indent=2, ensure_ascii=False))
         return 0
+
+    if args.listar_empresas:
+        log = Log(detalhado=True)
+        try:
+            erp = ERP(cfg, log)
+            erp.localizar()
+            form = erp.garantir_form()
+            empresas, aviso = erp.listar_empresas(form)
+            # Uma linha JSON so, para o painel ler sem depender do formato
+            # humano abaixo (que continua util no console).
+            print("EMPRESAS_JSON:" + json.dumps(
+                {"empresas": empresas, "aviso": aviso}, ensure_ascii=False
+            ))
+            print()
+            if aviso:
+                print(f"AVISO: {aviso}")
+            for emp in empresas:
+                print(
+                    f"  codigo={emp['codigo']:<5} nome={emp['nome']:<35} "
+                    f"cnpj={emp['cnpj'] or '-'}"
+                )
+            if empresas:
+                print()
+                print(
+                    "Para baixar somente uma empresa, use: "
+                    f"--empresa {empresas[0]['codigo']}"
+                )
+            return 0 if empresas else 3
+        except Exception as exc:
+            print("EMPRESAS_JSON:" + json.dumps(
+                {"empresas": [], "aviso": str(exc)}, ensure_ascii=False
+            ))
+            print(f"Falhou ao listar empresas: {exc}")
+            return 2
+        finally:
+            log.close()
 
     if args.diagnostico:
         log = Log(detalhado=cfg.log_detalhado)
@@ -10122,6 +11474,30 @@ def main(argv: Optional[list[str]] = None) -> int:
                     f"(config estava {cfg.base})."
                 )
                 cfg.base = base_trab
+            # Mesma ideia para a EMPRESA: o trabalho manda. Sem isso, escolher
+            # uma empresa no topo do painel faria o download de outro filtro
+            # ao continuar um trabalho criado com "todas" (ou com outra).
+            emp_trab = str(t.data.get("empresa") or "").strip()
+            if emp_trab and emp_trab != str(cfg.empresa or "").strip():
+                log.info(
+                    f"Usando a empresa do trabalho: {emp_trab} "
+                    f"(config estava {cfg.empresa or 'todas'})."
+                )
+                cfg.empresa = emp_trab
+                nome_trab = str(t.data.get("empresa_nome") or "").strip()
+                if nome_trab:
+                    # Mantem o nome bonito disponivel para o nome do arquivo.
+                    try:
+                        cfg.empresas = normalizar_empresas(
+                            [*cfg.empresas,
+                             {"codigo": emp_trab, "nome": nome_trab}]
+                        )
+                    except Exception:
+                        pass
+                log.info(
+                    "Continuando SOMENTE a empresa do trabalho. Para mudar a "
+                    "empresa, use Editar Trabalho no painel."
+                )
             limite = args.limite if args.limite is not None else cfg.limite_periodo
             if args.dias:
                 # Lista explicita (usada pelo "Reconferir dias" do painel): so
@@ -10228,17 +11604,17 @@ def main(argv: Optional[list[str]] = None) -> int:
                 )
                 return 0
 
-            path = TRABALHOS_DIR / Trabalho.nome_arquivo(cfg.base, inicio, fim)
+            path = TRABALHOS_DIR / Trabalho.nome_arquivo(
+                cfg.base, inicio, fim, cfg.nome_empresa()
+            )
             if path.exists() and not args.novo_trabalho:
                 t = Trabalho.carregar(path)
                 print(f"Trabalho existente encontrado; continuando: {t.json_path}")
             else:
-                sufixo = ""
-                if args.novo_trabalho:
-                    sufixo = "novo_" + datetime.now().strftime("%Y%m%d_%H%M%S")
                 t = Trabalho.criar(
                     cfg.base, inicio, fim, cfg.pasta_xml, plan, estado,
-                    refazer=args.forcar, sufixo=sufixo,
+                    refazer=args.forcar,
+                    empresa=cfg.empresa, empresa_nome=cfg.nome_empresa(),
                 )
                 print(f"Trabalho criado: {t.json_path}")
                 print("Cada dia e uma linha no JSON; o final tem a exportacao mensal.")
