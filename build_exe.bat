@@ -23,7 +23,7 @@ if exist "dist\BaixadorXML.exe" (
     copy /y "dist\BaixadorXML.exe" "BaixadorXML.exe" >nul
     echo.
     echo OK: BaixadorXML.exe gerado nesta pasta e em dist\ (versao %VERSAO%).
-    echo Coloque/use o exe na mesma pasta do config.json, trabalhos e logs.
+    echo Os dados (config, trabalhos, logs) ficam em dados-baixador\ ao lado do exe.
     echo.
     echo Para publicar a atualizacao: crie uma release no GitHub com a tag
     echo v%VERSAO% e anexe dist\BaixadorXML.exe como asset.

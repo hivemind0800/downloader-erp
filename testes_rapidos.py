@@ -6,6 +6,7 @@ Rode na pasta do projeto:  python testes_rapidos.py
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 import tempfile
 import time
@@ -404,6 +405,438 @@ checar(
     "renomear trabalho usa o nome da empresa",
     _renomeado is not None and "POSTO_VILAR" in _renomeado.name,
     _renomeado.name if _renomeado else "(sem mudanca)",
+)
+
+# ------------------------------- cache de posicao das empresas na lista
+_erp_pos = bx.ERP(bx.Config(), bx.Log(detalhado=False))
+_emp_pos = bx.Empresa.de_dict({"codigo": "001", "nome": "POSTO VILAR"})
+_chave = _erp_pos._chave_posicao_empresa(_emp_pos)
+checar("chave de posicao inclui instancia e empresa",
+       _chave.endswith("|001"), _chave)
+_erp_pos._posicao_empresas[_chave] = (3, 1)
+_t0 = time.time()
+_res = _erp_pos._indice_empresa_na_lista(None, None, _emp_pos)
+_dt = time.time() - _t0
+checar(
+    "empresa usa posicao em cache (sem OCR)",
+    _res == (3, 1, -1) and _dt < 0.05,
+    f"{_res} em {_dt*1000:.1f}ms",
+)
+
+# _aguardar_form nao perde meio segundo quando a tela ja esta pronta
+_erp_tela = bx.ERP(bx.Config(), bx.Log(detalhado=False))
+_erp_tela.form_ativo = lambda: object()
+_t0 = time.time()
+_f = _erp_tela._aguardar_form(timeout=1)
+_dt = time.time() - _t0
+checar("aguardar_form sai na hora se a tela existe", _f is not None and _dt < 0.05,
+       f"{_dt*1000:.1f}ms")
+
+# ------------------------- Ctrl+L sem varrer a arvore de UI Automation
+# `form_ativo()` custava ~500 ms porque varria a arvore do ERP por
+# GetChildren(). Agora as telas sao achadas por EnumChildWindows (~1 ms).
+_erp_fast = bx.ERP(bx.Config(), bx.Log(detalhado=False))
+_erp_fast.hwnd = 0
+_erp_fast._mdi_hwnd = lambda: 0
+checar("form_ativo sem MDI devolve None (sem travar)", _erp_fast.form_ativo() is None)
+checar(
+    "sem janela do ERP o metodo rapido nao se aplica",
+    _erp_fast._forms_por_win32() is None,
+)
+checar(
+    "constante da tela do Processamento",
+    bx.AUTOMATION_FORM_LOTE == "FormLoteNFe",
+    bx.AUTOMATION_FORM_LOTE,
+)
+
+
+# --------------------------- geometria/arrasto da barra de rolagem da lista
+class _FakeRect:
+    def __init__(self, left, top, right, bottom):
+        self.left, self.top = left, top
+        self.right, self.bottom = right, bottom
+
+
+_g = {
+    "cx": 100, "topo": 250, "curso": 90, "h_thumb": 50,
+    "frac_visivel": 0.35, "y": 250,
+}
+# O alvo do arrasto nunca pode passar do curso (senao o press cai fora do thumb).
+_alvos = []
+
+
+def _fake_setpos(x, y):
+    _alvos.append(y)
+
+
+_orig_setpos = __import__("uiautomation").SetCursorPos
+_orig_mouse = __import__("ctypes").windll.user32.mouse_event
+__import__("uiautomation").SetCursorPos = _fake_setpos
+__import__("ctypes").windll.user32.mouse_event = lambda *a: None
+try:
+    bx.ERP._arrastar_thumb(dict(_g), 1.0)
+    _topo_ok = min(_alvos) <= 250 + 25 <= max(_alvos)
+    _fundo_ok = max(_alvos) <= 250 + 90 + 25 + 1
+    bx.ERP._arrastar_thumb(dict(_g), -5.0)   # fracao fora da faixa: clampa
+    _clamp_ok = min(_alvos) >= 250
+finally:
+    __import__("uiautomation").SetCursorPos = _orig_setpos
+    __import__("ctypes").windll.user32.mouse_event = _orig_mouse
+
+checar("arrasto do thumb respeita o curso", _topo_ok and _fundo_ok,
+       f"alvos {min(_alvos)}..{max(_alvos)}")
+checar("arrasto do thumb clampa a fracao", _clamp_ok)
+
+# Selecao por nome: o ERP filtra a lista, entao o termo tem que ser o nome.
+_emp_sel = bx.Empresa.de_dict({"codigo": "017", "nome": "POSTO TABULEIRINHO"})
+_erp_sel = bx.ERP(bx.Config(), bx.Log(detalhado=False))
+checar(
+    "selecao por nome usa o nome da empresa",
+    " ".join(str(_emp_sel.nome or "").split()) == "POSTO TABULEIRINHO",
+    _emp_sel.nome,
+)
+checar(
+    "_empresa_confere aceita o nome exato do combo",
+    bx._empresa_confere("POSTO TABULEIRINHO", _emp_sel)
+    and not bx._empresa_confere("POSTO SITIO NOVO", _emp_sel),
+)
+
+# --------------------------------- modo insistente (espera e recomeca)
+checar(
+    "config tem modo insistente desligado por padrao",
+    bx.Config().modo_insistente is False
+    and int(bx.Config().insistente_espera) == 300,
+    f"{bx.Config().modo_insistente} / {bx.Config().insistente_espera}",
+)
+checar(
+    "_fmt_espera formata minutos e horas",
+    bx._fmt_espera(300) == "5 min"
+    and bx._fmt_espera(3600) == "1 h"
+    and bx._fmt_espera(90) == "1 min 30 s",
+    bx._fmt_espera(300),
+)
+# A espera do modo insistente precisa ser ABORTAVEL (F12/Parar).
+_t0 = time.time()
+bx.ABORTADOR.evento.clear()
+try:
+    import threading as _th
+
+    def _f12():
+        time.sleep(0.3)
+        bx.ABORTADOR.evento.set()
+
+    _th.Thread(target=_f12, daemon=True).start()
+    _tlac2 = bx.Log(detalhado=False)
+    _tlac2.info = lambda *a, **k: None
+    bx.esperar_insistente(30, _tlac2, motivo="teste")
+    _abortou = False
+except bx.Abortado:
+    _abortou = True
+finally:
+    bx.ABORTADOR.evento.clear()
+checar(
+    "espera do modo insistente e abortavel pelo F12",
+    _abortou and (time.time() - _t0) < 3.0,
+    f"{time.time() - _t0:.1f}s",
+)
+# Trabalho: `concluidos` x `terminou`.
+_tmp_ins = Path(tempfile.mkdtemp(prefix="insist_"))
+_t_ins = bx.Trabalho.criar(
+    "base_ins", date(2025, 1, 1), date(2025, 1, 3),
+    _tmp_ins / "acervo", None, bx.Estado(_tmp_ins / "estado.json"),
+)
+checar("trabalho novo ainda nao terminou", not _t_ins.terminou())
+for _iso in ("2025-01-01", "2025-01-02", "2025-01-03"):
+    _t_ins.data["dias"][_iso]["status"] = _t_ins.STATUS_OK
+checar("trabalho com todos OK terminou", _t_ins.terminou())
+_t_ins.data["dias"]["2025-01-02"]["status"] = _t_ins.STATUS_FALHA
+checar("trabalho com 1 FALHA nao terminou", not _t_ins.terminou())
+checar(
+    "concluidos nao inclui FALHA",
+    len(_t_ins.concluidos()) == 2,
+    str(len(_t_ins.concluidos())),
+)
+shutil.rmtree(_tmp_ins, ignore_errors=True)
+
+# O laco do modo insistente recomeca ate terminar (rodada simulada).
+_tmp_laco = Path(tempfile.mkdtemp(prefix="laco_"))
+_est_laco = bx.Estado(_tmp_laco / "estado.json")
+_t_laco = bx.Trabalho.criar(
+    "base_laco", date(2025, 1, 1), date(2025, 1, 4),
+    _tmp_laco / "acervo", None, _est_laco,
+)
+_cfg_laco = bx.Config()
+_cfg_laco.modo_insistente = True
+_cfg_laco.insistente_espera = 0.05
+_cfg_laco.insistente_limite_horas = 0
+_erp_laco = bx.ERP(_cfg_laco, bx.Log(detalhado=False))
+_cont = {"n": 0}
+
+
+def _rodada_teste(erp_, plan_, estado_, cfg_, log_, dias, **kw):
+    """Cada rodada resolve um dia; a ultima termina o trabalho."""
+    _cont["n"] += 1
+    if dias:
+        _t_laco.registrar(
+            list(dias)[0],
+            bx.ResultadoDia(data=list(dias)[0], status="ok", marcados=5),
+        )
+    return []
+
+
+_tlac = bx.Log(detalhado=False)
+_tlac.info = lambda *a, **k: None
+_tlac.warn = lambda *a, **k: None
+_tlac.error = lambda *a, **k: None
+_tlac.resumo = lambda *a, **k: None
+
+_orig_volta = bx._executar_lote_uma_volta
+bx._executar_lote_uma_volta = _rodada_teste
+try:
+    _t0 = time.time()
+    import contextlib as _ctx
+    import io as _io
+    with _ctx.redirect_stdout(_io.StringIO()):
+        bx.executar_lote(
+            _erp_laco, None, _est_laco, _cfg_laco,
+            _tlac, _t_laco.pendentes(),
+            trabalho=_t_laco, interativo=False,
+        )
+    _dt = time.time() - _t0
+finally:
+    bx._executar_lote_uma_volta = _orig_volta
+checar(
+    "modo insistente recomeca ate terminar",
+    _t_laco.terminou() and _cont["n"] >= 4,
+    f"{_cont['n']} rodada(s) em {_dt:.1f}s",
+)
+checar(
+    "modo insistente nao espera 5 min entre rodadas do teste",
+    _dt < 10,
+    f"{_dt:.1f}s",
+)
+# Sessao expirada: nao insiste (precisa de login manual).
+_t_laco2 = bx.Trabalho.criar(
+    "base_laco2", date(2025, 2, 1), date(2025, 2, 3),
+    _tmp_laco / "acervo2", None, _est_laco,
+)
+_erp_laco2 = bx.ERP(_cfg_laco, bx.Log(detalhado=False))
+_cont["n"] = 0
+
+
+def _rodada_sem_login(erp_, plan_, estado_, cfg_, log_, dias, **kw):
+    _cont["n"] += 1
+    erp_.sessao_expirada = True
+    return []
+
+
+bx._executar_lote_uma_volta = _rodada_sem_login
+try:
+    _t0 = time.time()
+    with _ctx.redirect_stdout(_io.StringIO()):
+        bx.executar_lote(
+            _erp_laco2, None, _est_laco, _cfg_laco,
+            _tlac, _t_laco2.pendentes(),
+            trabalho=_t_laco2, interativo=False,
+        )
+    _dt2 = time.time() - _t0
+finally:
+    bx._executar_lote_uma_volta = _orig_volta
+checar(
+    "modo insistente para quando a sessao morre (nao espera)",
+    _cont["n"] == 1 and _dt2 < 5,
+    f"{_cont['n']} rodada(s) em {_dt2:.1f}s",
+)
+# Trava: 3 rodadas sem nenhum progresso nao podem girar para sempre.
+_t_laco3 = bx.Trabalho.criar(
+    "base_laco3", date(2025, 4, 1), date(2025, 4, 3),
+    _tmp_laco / "acervo3", None, _est_laco,
+)
+_erp_laco3 = bx.ERP(_cfg_laco, _tlac)
+_cont["n"] = 0
+
+
+def _rodada_nada(erp_, plan_, estado_, cfg_, log_, dias, **kw):
+    _cont["n"] += 1
+    return []
+
+
+bx._executar_lote_uma_volta = _rodada_nada
+try:
+    _t0 = time.time()
+    with _ctx.redirect_stdout(_io.StringIO()):
+        bx.executar_lote(
+            _erp_laco3, None, _est_laco, _cfg_laco,
+            _tlac, _t_laco3.pendentes(),
+            trabalho=_t_laco3, interativo=False,
+        )
+    _dt3 = time.time() - _t0
+finally:
+    bx._executar_lote_uma_volta = _orig_volta
+checar(
+    "modo insistente para apos 3 rodadas sem progresso",
+    _cont["n"] == 4 and _dt3 < 10,
+    f"{_cont['n']} rodada(s) em {_dt3:.1f}s",
+)
+shutil.rmtree(_tmp_laco, ignore_errors=True)
+
+# --------------------------------- aviso flutuante (toast) do modo trabalho
+checar(
+    "config tem aviso flutuante ligado por padrao",
+    bool(bx.Config().aviso_flutuante) is True
+    and 0.3 <= float(bx.Config().aviso_flutuante_transparencia) <= 1.0,
+    f"{bx.Config().aviso_flutuante} / "
+    f"{bx.Config().aviso_flutuante_transparencia}",
+)
+# Sem o modo trabalho, o toast NAO sobe (nao incomoda quem nao usa).
+_cfg_toast = bx.Config()
+_cfg_toast.modo_trabalho = False
+_cfg_toast.aviso_flutuante = True
+bx._TOAST = None
+bx.iniciar_aviso_flutuante(_cfg_toast, bx.Log(detalhado=False), "x")
+checar("toast nao sobe fora do modo trabalho", bx._TOAST is None)
+# Com o modo trabalho mas com o aviso desligado, tambem nao sobe.
+_cfg_toast.modo_trabalho = True
+_cfg_toast.aviso_flutuante = False
+bx.iniciar_aviso_flutuante(_cfg_toast, bx.Log(detalhado=False), "x")
+checar("toast respeita o desligamento no config", bx._TOAST is None)
+# O processo do toast nao abre tk no processo principal (evita o abort do Tcl).
+import inspect as _insp
+_fonte_toast = _insp.getsource(bx._Toast)
+checar(
+    "toast roda em processo separado (sem tk.Tk na thread principal)",
+    "subprocess.Popen" in _fonte_toast and "tk.Tk()" not in _fonte_toast,
+)
+checar(
+    "toast tem o script com tkinter",
+    "tk.Tk()" in bx._TOAST_SCRIPT and "ButtonPress-1" in bx._TOAST_SCRIPT,
+    "script do toast",
+)
+checar(
+    "sinais do painel viram tipos do toast",
+    bx._TOAST_TIPO_POR_ESTADO.get("salvando") == "salvando"
+    and bx._TOAST_TIPO_POR_ESTADO.get("liberado") == "liberado"
+    and bx._TOAST_TIPO_POR_ESTADO.get("esperando") == "esperando",
+)
+# O balao de "pode usar" tambem nao pode abrir tk no processo principal.
+_fonte_balao = _insp.getsource(bx.avisar_pc_liberado)
+checar(
+    "aviso 'pode usar' usa processo separado",
+    "subprocess.run" in _fonte_balao and "tk.Tk()" not in _fonte_balao,
+)
+# No EXE, `python -c` nao existe: o toast usa a flag interna --toast.
+_orig_frozen = getattr(sys, "frozen", False)
+sys.frozen = True
+try:
+    _cmd_toast = bx._comando_toast()
+    _cmd_balao = bx._comando_balao_liberado("x")
+finally:
+    if _orig_frozen:
+        sys.frozen = _orig_frozen
+    else:
+        del sys.frozen
+checar(
+    "no EXE o toast usa --toast (nao -c)",
+    "--toast" in _cmd_toast and "-c" not in _cmd_toast
+    and "--toast-liberado" in _cmd_balao and "-c" not in _cmd_balao,
+    str(_cmd_toast[-1]),
+)
+# No fonte, `-c` funciona e nao precisa da flag.
+_cmd_fonte = bx._comando_toast()
+checar("no fonte o toast usa -c", "-c" in _cmd_fonte)
+
+# --------------------------------- janela duplicada do seletor de programas
+# Bug do ERP: o Ctrl+L as vezes abre DUAS janelas "Selecione um Programa".
+# O risco e digitar/confirmar na janela errada. Aqui o que importa:
+#   1. so olhar janelas do MESMO processo do ERP (pode haver 2 instancias);
+#   2. entre as iguais, preferir a que esta em primeiro plano;
+#   3. fechar a extra SEM clique de mouse (InvokePattern/Window.Close);
+#   4. se o MDI ainda nao sabe qual aba esta ativa, nao chutar/digitar.
+_erp_dup = bx.ERP(bx.Config(), bx.Log(detalhado=False))
+_erp_dup.pid = 4242
+checar(
+    "dialogo de outro processo e ignorado",
+    _erp_dup._dialogo_e_nosso(4242) and not _erp_dup._dialogo_e_nosso(9999),
+)
+_erp_dup.pid = 0
+checar("sem PID localizado nao filtra (nao trava o fluxo)", _erp_dup._dialogo_e_nosso(1234))
+
+# _dialogo_preferido escolhe a janela em primeiro plano.
+_erp_dup.pid = 4242
+_erp_dup._fg = lambda: 222   # 222 = a segunda janela
+_erp_dup.listar_dialogos_programa = lambda: [
+    (111, 4242, "Selecione um Programa"),
+    (222, 4242, "Selecione um Programa"),
+]
+_pref = _erp_dup._dialogo_preferido((111, 4242, "Selecione um Programa"))
+checar("janela duplicada: prefere a que esta na frente", _pref[0] == 222, str(_pref[0]))
+
+# Sem nenhuma delas na frente, mantem a primeira (nao inventa escolha).
+_erp_dup._fg = lambda: 0
+_pref2 = _erp_dup._dialogo_preferido((111, 4242, "Selecione um Programa"))
+checar("sem janela na frente, mantem a primeira", _pref2[0] == 111, str(_pref2[0]))
+
+# Fechar a extra usa padroes do UI Automation, nunca clique de mouse.
+_fechados = []
+_erp_dup._fechar_dialogo_programa = lambda h: _fechados.append(h)
+_erp_dup.limpar_dialogos_programa(exceto=222)
+checar(
+    "fecha a janela extra e mantem a escolhida",
+    _fechados == [111],
+    str(_fechados),
+)
+_fechados.clear()
+_erp_dup.limpar_dialogos_programa()
+checar("sem 'exceto' fecha todas as duplicatas", sorted(_fechados) == [111, 222],
+       str(_fechados))
+
+# form_ativo(estrito) nao devolve a primeira aba quando o MDI nao responde.
+class _Form:
+    def __init__(self, hwnd):
+        self.NativeWindowHandle = hwnd
+
+
+_erp_st = bx.ERP(bx.Config(), bx.Log(detalhado=False))
+_erp_st._mdi_hwnd = lambda: 555
+_erp_st.listar_forms = lambda: [_Form(111), _Form(222)]
+_orig_send = __import__("ctypes").windll.user32.SendMessageW
+__import__("ctypes").windll.user32.SendMessageW = lambda *a: 0   # MDI nao sabe
+try:
+    _estrito = _erp_st.form_ativo(estrito=True)
+    _solto = _erp_st.form_ativo()
+finally:
+    __import__("ctypes").windll.user32.SendMessageW = _orig_send
+checar("form_ativo(estrito) nao chuta a aba quando o MDI nao sabe",
+       _estrito is None and _solto is not None)
+
+# Obs.: os testes acima trocam TRABALHOS_DIR/MANIFESTOS_DIR por pastas
+# temporarias, entao conferimos os caminhos que NAO sao substituidos.
+checar(
+    "caminhos fixos ficam em dados-baixador",
+    all(
+        str(getattr(bx, nome)).startswith(str(bx.DADOS_DIR))
+        for nome in (
+            "CONFIG_PATH", "STATE_PATH", "PROGRESS_PATH", "LOG_DIR",
+            "CONFERENCIAS_DIR", "DIAGNOSTICOS_DIR", "QUARENTENA_DIR",
+            "BACKUP_DIR",
+        )
+    ),
+    str(bx.DADOS_DIR),
+)
+checar(
+    "pasta de dados tem o nome combinado",
+    bx.DADOS_DIR.name == "dados-baixador",
+    bx.DADOS_DIR.name,
+)
+checar(
+    "pasta de dados fica ao lado do programa",
+    bx.DADOS_DIR.parent == bx.APP_DIR,
+)
+# A migracao roda sozinha: pasta/arquivos antigos nao ficam mais na raiz.
+checar(
+    "nao sobrou config.json na raiz do programa",
+    not (bx.APP_DIR / "config.json").exists()
+    or (bx.DADOS_DIR / "config.json").exists(),
 )
 checar(
     "slug de empresa aceita codigo e slug",

@@ -37,7 +37,9 @@ e desative os aliases `python.exe` e `python3.exe`.
 ## Antes de rodar
 
 - Deixe o ERP **aberto e logado** na base correta. Não precisa abrir a tela do processamento:
-  o script usa **Ctrl+L** → **Selecione um Programa** → botão **F3 - Processamento de DF-e em Lote**.
+  o script usa **Ctrl+L** → **Selecione um Programa** → pesquisa **Processamento de DF-e em Lote**.
+  Esse caminho ficou rápido (~2 s): antes o programa varria a árvore inteira do ERP para achar a
+  tela, o que custava ~0,5 s por consulta e dava a impressão de "estar pensando".
 - Execute o **`executar.bat`** e aceite o UAC: o ERP roda elevado e a automação precisa do mesmo
   nível para enxergar os controles.
 - **Não abra nem feche abas do Processamento** durante a execução. O script usa `abas`
@@ -127,19 +129,27 @@ devolve no combo do painel (código, nome e CNPJ). Escolha a empresa e rode norm
 **Como a lista é lida (e por que usa OCR)**: o Adaptive Business desenha a lista de empresas num
 painel WinForms que **não expõe o texto dos itens** para o UI Automation (a árvore para num
 `PaneControl` vazio — confirmado no ERP real). Por isso a leitura é feita por **captura de tela +
-OCR**, rolando a lista até o fim. Medido no ERP real:
+OCR**, pulando de tela em tela pela **barra de rolagem** do próprio popup. Medido no ERP real:
 
 - base `postosvilar` — 4 empresas, todas lidas corretamente;
 - base `postosuniao` — **19 empresas**, todas lidas, sem duplicatas, estável em várias execuções.
+
+A lista também expõe uma `ScrollBarControl` de verdade, com um `ThumbControl` que mostra a
+**posição exata**. Em vez de girar a roda do mouse uma vez por linha (~0,9 s cada), o programa
+arrasta o thumb direto para a posição desejada: a leitura cai de ~12 s para ~6 s e o número de
+capturas/OCR cai de 6 para 5. Sem essa barra (versões antigas do ERP), volta para a roda do mouse.
 
 O OCR roda **uma vez por captura** (não uma vez por linha) e **sem abrir janela de console**
 (`CREATE_NO_WINDOW`), para não piscar telas pretas durante a leitura. As linhas do formulário que
 aparecem atrás da lista (datas, "Modelo de Doc. Fiscal"…) são descartadas por um filtro.
 
-**Selecionar a empresa** é feito clicando na linha da lista (o combo não aceita a escolha só por
-digitar o código). Isso foi validado para as empresas que cabem na primeira tela da lista; para as
-que exigem rolar, a seleção pode falhar dependendo da versão do ERP — nesse caso o painel **avisa**
-e pede para selecionar manualmente no campo Empresa, em vez de escolher a empresa errada.
+**Selecionar a empresa**: o combo **filtra a lista enquanto se escreve** o nome. É assim que a
+seleção é feita agora — escreve o nome da empresa no campo, o ERP deixa só as linhas que casam e o
+`Enter` aplica. Não precisa rolar nem ler a tela: cai de até ~12 s para ~1,8 s por empresa, e
+funciona para qualquer empresa da lista (inclusive as que exigem rolagem). A escolha é **confirmada
+pelo valor do campo** antes de seguir; se o nome não casar com nenhuma empresa, o campo não muda e o
+programa cai no caminho antigo (encontrar a linha na lista) antes de desistir. Ao final, se nada
+funcionar, o painel **avisa** e pede para selecionar manualmente, em vez de escolher a empresa errada.
 
 **Aba Execução**
 
@@ -247,8 +257,9 @@ se quer parar; o save no ERP pode continuar e o staging/trabalho retomam na pró
 
 O exe junta o painel e o CLI e **não precisa de Python instalado** para rodar.
 
-- **Onde colocar**: na mesma pasta do `config.json`, `trabalhos`, `logs` e `manifestos`
-  (por exemplo, `D:\Downloader`). Ele usa os arquivos **ao lado do exe**, não os do Python.
+- **Onde colocar**: em qualquer pasta (por exemplo, `D:\Downloader`). Ele usa os arquivos **ao lado
+  do exe** e guarda tudo o que grava dentro de `dados-baixador/` nessa mesma pasta — não mistura com
+  a instalação do Python.
 - **Duplo clique**: pede UAC e abre o painel; o console fica escondido.
 - **CLI** (terminal como administrador):
   ```bat
@@ -337,7 +348,7 @@ então a próxima abertura já vem como você deixou. O tempo de antecedência d
 **O que acontece**:
 
 1. O robô prepara o lote (até `abas` dias), dispara os saves e **devolve o computador**: aparece um
-   aviso verde no canto por **15 segundos** (com bipe) — **“Pode usar o computador”** — e o rodapé
+   aviso verde no canto por **12 segundos** (com bipe) — **“Pode usar o computador”** — e o rodapé
    do painel passa a mostrar o mesmo recado.
 2. Enquanto qualquer aba estiver salvando, a fila **espera o lote terminar** (até
    `modo_trabalho_espera_lote`, padrão 900 s = 15 min) em vez de sair preparando o próximo dia.
@@ -356,6 +367,23 @@ então a próxima abertura já vem como você deixou. O tempo de antecedência d
 - Mexer no ERP manualmente durante o save pode atrapalhar a automação; espere o aviso verde.
 - O modo trabalho **não** altera o que é baixado: é só o revezamento do mouse/teclado e a espera
   do lote.
+
+### Aviso flutuante (toast)
+
+Com o modo trabalho ligado, uma **janela pequena (toast)** fica na tela mostrando o que o robô está
+fazendo — o dia que está preparando, quanto já baixou, quando devolveu o computador, e a contagem
+do modo insistente.
+
+- **Sempre por cima** das outras janelas, mas **transparente** (padrão 0,85; dá para deixar em 0,30).
+- **Arrastável**: clique em qualquer ponto e arraste para o canto que preferir. A posição fica
+  salva em `dados-baixador/estado.json` e é usada nas próximas execuções.
+- As cores mudam com o estado: laranja = preparando, azul = salvando, verde = PC liberado,
+  roxo = esperando pelo modo insistente.
+- Não rouba o foco e não atrapalha o ERP (o programa ignora a própria janela ao procurar o ERP).
+
+Ligar/desligar e ajustar a opacidade: **Configurações → “Modo trabalho”** → **Aviso flutuante** +
+campo de opacidade. No `config.json`: `aviso_flutuante` e `aviso_flutuante_transparencia`.
+No console o toast também aparece (o modo trabalho funciona sem o painel).
 
 ### 1 — Criar/abrir trabalho de um período
 
@@ -779,6 +807,38 @@ Um dia em **FALHA** não fica só marcado: ele volta para a fila.
 - Para forçar um número diferente de voltas numa execução: `--retentativas 2`
   (ou ajuste `retentativas_falhas` no `config.json`).
 
+### Modo insistente (recomeça sozinho até terminar)
+
+Quando uma rodada termina com dias faltando, o programa **espera 5 minutos e recomeça
+sozinho**, repetindo até o trabalho terminar. É para deixar rodando de madrugada, sem
+precisar clicar em "Continuar" a cada falha.
+
+- **No painel**: marque **Modo insistente (recomeça sozinho)** e use *Continuar trabalho*
+  ou *Retentar falhas* normalmente.
+- **No console**:
+
+  ```bat
+  python baixar_xml.py --continuar --insistente
+  python baixar_xml.py --trabalho trabalhos\trabalho_....work --insistente --insistente-espera 600
+  ```
+
+  `--insistente-espera` é o tempo em segundos entre as rodadas (padrão **300** = 5 min).
+  `--insistente-horas` limita a quantas horas insistir (padrão **0** = sem limite).
+
+O modo insistente **para** quando:
+
+| Situação | Por quê |
+|---|---|
+| Não falta mais nenhum dia | o trabalho terminou |
+| Você aperta **Parar** no painel ou **F12** | você pediu para parar (a espera também é interrompida na hora) |
+| O ERP perdeu o login/sessão | insistir não resolve; alguém precisa entrar no ERP de novo |
+| Passou de `insistente_horas` (se você definir) | você limitou o tempo |
+
+Durante a espera, o painel mostra `Modo insistente: recomeca em 4 min`. Cada rodada nova
+**retoma de onde parou**: os dias já OK não são refeitos, e o staging/manifesto existentes
+são aproveitados. No modo `--falhas`, o insistente só repete os **dias em FALHA** — não pega
+os pendentes de outros dias.
+
 ## Conferência do acervo (antes de continuar)
 
 Antes de continuar um trabalho, o script audita os dias já **OK** contra os XMLs no disco. Se
@@ -1015,6 +1075,8 @@ Para o teste do catálogo em si, a lógica já foi validada com um diálogo fake
 **Janela de pesquisa duplicada:**
 - durante um dia, aperte **Ctrl+L**; o script deve fechar a janela extra e continuar;
 - o log mostra `janela(s) extra(s) de 'Selecione um Programa' fechada(s)`;
+- a duplicata é fechada pelo padrão do Windows (sem clique de mouse), e a janela que sobra
+  é trazida para a frente antes da pesquisa;
 - se ela insistir, aumente `tentativas_tela`.
 
 **F12:**
@@ -1057,6 +1119,9 @@ ajusto o tratamento (fechar, repetir, abortar o dia ou parar tudo).
   "tentativas_salvamento": 2,
   "tentativas_tela": 3,
   "retentativas_falhas": 1,
+  "modo_insistente": false,
+  "insistente_espera": 300,
+  "insistente_limite_horas": 0,
   "validar_xml": true,
   "verificar_conexao": true,
   "erp_porta": 7459,
@@ -1074,6 +1139,8 @@ ajusto o tratamento (fechar, repetir, abortar o dia ou parar tudo).
   "modo_trabalho": true,
   "modo_trabalho_aviso": 60,
   "modo_trabalho_prorrogar": 60,
+  "aviso_flutuante": true,
+  "aviso_flutuante_transparencia": 0.85,
   "modo_trabalho_espera_lote": 900,
   "bloco_modo": "dia",
   "log_detalhado": false,
@@ -1177,6 +1244,16 @@ Medido no fluxo de um dia (preencher + pesquisar): **~8,4 s → ~1,6 s**. Em 30 
 **4 min a menos**; em 120 dias, perto de **13 min**. Nenhuma condição de segurança foi removida —
 só passou a ser verificada em vez de presumida por tempo.
 
+**Abrir a tela do Processamento**: `_aguardar_form` dormia 0,5 s por ciclo; agora consulta a cada
+30–120 ms e retorna no instante em que a tela existe (tela pronta em 0 s = 0 s de espera, em vez de
+0,5 s). O Ctrl+L também espera o "Selecione um Programa" por consulta, não por sono.
+
+**Selecionar a empresa**: cada seleção relia a lista do ERP por OCR (~0,6 s) só para descobrir a
+linha. Agora a posição de cada empresa (índice e rolagem) fica em cache, preenchido na própria
+leitura do "Identificar empresas" e na primeira seleção. Da segunda vez em diante a empresa é
+localizada **sem OCR** (ordem de milissegundos). O clique na linha também passou a usar detecção de
+faixas por pixels (~12 ms) em vez de OCR (~590 ms) — cerca de **50× mais rápido** só nesse passo.
+
 O **repositório de atualização não fica no config**: é fixo no programa
 (`versao.py → REPO = "hivemind0800/downloader-erp"`).
 - **modo_trabalho**: liga o modo trabalho (no `config.json` atual está `true`; o padrão de fábrica é
@@ -1191,34 +1268,51 @@ O **repositório de atualização não fica no config**: é fixo no programa
 
 ## Arquivos gerados
 
-- `trabalhos/<base>_<empresa>_<inicio>_a_<fim>.work` — o trabalho (fonte de verdade). Por dentro é
-  JSON; a extensão é do programa. Trabalhos antigos em `.json` são migrados sozinhos na primeira
-  carga (o original fica como `*.json.bak`).
-- `trabalhos/..._export.csv` — exportação mensal (quando você usa a opção 3).
-- `trabalhos/ultimo.txt` — aponta para o último trabalho usado (para `--continuar`).
-- `manifestos/<base>_<data>.json` — arquivos conferidos de cada dia (auditoria e retry), com
-  `documentos` (NF-e únicas) e `eventos` separados.
-- `conferencias/indice_<base>_todos.csv` e `indice_<base>_ok.csv` — índice derivado, um registro
-  por XML do manifesto (todos os dias / somente OK).
-- `conferencias/conferencia_<base>_<data>.csv` — auditoria por dia.
-- `conferencias/problemas_<base>_<data>.csv` e `resumo_<base>_<data>.txt` — problemas e leitura
-  humana. Nada disso altera o trabalho ou o manifesto.
-- `_tmp_baixador/<data>/` (ou `pasta_tmp`) — staging dos dias em andamento; é apagado depois
-  que o dia fecha. Se um dia falhar, ele fica para a próxima rodada. No modo de blocos o staging
-  temporário é `_tmp_baixador/bloco_<inicio>_a_<fim>/` e some quando o bloco é separado por dia.
-- `quarentena/<data>/` — XMLs corrompidos encontrados na conferência.
-- `logs/automacao_AAAAMMDD.log` e `logs/historico.csv` — histórico técnico. Com **Gerar log
+**Tudo fica dentro de `dados-baixador/`**, ao lado do `BaixadorXML.exe`:
+
+```
+dados-baixador/
+  config.json      estado.json      progresso.json
+  trabalhos/       manifestos/      conferencias/
+  logs/            diagnosticos/    quarentena/     backups/
+```
+
+Antes eram 9 pastas soltas ao lado do EXE. Na primeira execução da versão nova, o programa **move
+automaticamente** as pastas e os arquivos antigos para dentro de `dados-baixador/` (move, não
+copia; nunca sobrescreve). Se não tiver permissão para mover, ele continua funcionando com a pasta
+nova e deixa as antigas onde estão.
+
+- `dados-baixador/trabalhos/<base>_<empresa>_<inicio>_a_<fim>.work` — o trabalho (fonte de verdade).
+  Por dentro é JSON; a extensão é do programa. Trabalhos antigos em `.json` são migrados sozinhos na
+  primeira carga (o original fica como `*.json.bak`).
+- `dados-baixador/trabalhos/..._export.csv` — exportação mensal.
+- `dados-baixador/trabalhos/ultimo.txt` — aponta para o último trabalho usado (para `--continuar`).
+- `dados-baixador/manifestos/<base>_<data>.json` — arquivos conferidos de cada dia (auditoria e
+  retry), com `documentos` (NF-e únicas) e `eventos` separados.
+- `dados-baixador/conferencias/indice_<base>_todos.csv` e `indice_<base>_ok.csv` — índice derivado,
+  um registro por XML do manifesto (todos os dias / somente OK).
+- `dados-baixador/conferencias/conferencia_<base>_<data>.csv` — auditoria por dia.
+- `dados-baixador/conferencias/problemas_<base>_<data>.csv` e `resumo_<base>_<data>.txt` — problemas
+  e leitura humana. Nada disso altera o trabalho ou o manifesto.
+- `_tmp_baixador/<data>/` (ou `pasta_tmp`) — staging dos dias em andamento, **na pasta pai do
+  acervo** (não em `dados-baixador/`); é apagado depois que o dia fecha. Se um dia falhar, ele fica
+  para a próxima rodada. No modo de blocos o staging é `_tmp_baixador/bloco_<inicio>_a_<fim>/` e some
+  quando o bloco é separado por dia.
+- `dados-baixador/quarentena/<data>/` — XMLs corrompidos encontrados na conferência.
+- `dados-baixador/logs/automacao_AAAAMMDD.log` e `historico.csv` — histórico técnico. Com **Gerar log
   detalhado** desligado, o `automacao_*.log` recebe só avisos/erros/resumo e pode nem ser criado.
-- `logs/dialogos_erp.csv` — catálogo dos diálogos do ERP (data, contexto, título, texto, ação).
-- `logs/dialogos_erp/*.png` — print de cada diálogo tratado (para conferência/OCR).
-- `logs/erros_erp.csv` — catálogo de erros lidos do log do BackOffice.
-- `logs/crash_AAAAMMDD_HHMMSS.txt` — detalhes de uma falha não tratada.
-- `diagnosticos/diagnostico_AAAAMMDD_HHMMSS.zip` — pacote de suporte (logs, estado, config, ERP).
-- `diagnostico.bat` — atalho para gerar o pacote de diagnóstico.
-- `ocr_dialogo.ps1` — OCR nativo usado para ler o texto dos diálogos DevExpress.
-- `logs/painel_AAAAMMDD_HHMMSS.log` — saída de cada execução disparada pelo painel. Com
-  **Gerar log detalhado** desligado, grava só avisos/erros (o andamento completo continua na
+- `dados-baixador/logs/dialogos_erp.csv` — catálogo dos diálogos do ERP (data, contexto, título,
+  texto, ação).
+- `dados-baixador/logs/dialogos_erp/*.png` — print de cada diálogo tratado (para conferência/OCR).
+- `dados-baixador/logs/erros_erp.csv` — catálogo de erros lidos do log do BackOffice.
+- `dados-baixador/logs/crash_AAAAMMDD_HHMMSS.txt` — detalhes de uma falha não tratada.
+- `dados-baixador/diagnosticos/diagnostico_AAAAMMDD_HHMMSS.zip` — pacote de suporte.
+- `diagnostico.bat` — atalho para gerar o pacote de diagnóstico (fica ao lado do EXE).
+- `ocr_dialogo.ps1` — OCR nativo usado para ler o texto dos diálogos DevExpress (ao lado do EXE).
+- `dados-baixador/logs/painel_AAAAMMDD_HHMMSS.log` — saída de cada execução disparada pelo painel.
+  Com **Gerar log detalhado** desligado, grava só avisos/erros (o andamento completo continua na
   janela).
+
 
 ## Problemas comuns
 
@@ -1237,18 +1331,31 @@ exceção no antivírus para a pasta do programa. Assinatura digital (certificad
 SmartScreen, mas não é algo que o projeto tenha hoje.
 
 **Não abre a tela do processamento**
-O script usa **Ctrl+L** e clica em **F3 - Processamento de DF-e em Lote** no diálogo
+O script usa **Ctrl+L** e pesquisa **Processamento de DF-e em Lote** no diálogo
 **Selecione um Programa**. Se o diálogo ficar aberto, ele fecha. Se ainda assim não abrir,
 abra a tela manualmente e rode de novo.
 
 **A janela “Selecione um Programa” abriu de novo e travou tudo**
-Isso é a “janela fantasma” da pesquisa. O script agora:
+Isso é a “janela fantasma” da pesquisa. É um bug do próprio ERP: o Ctrl+L às vezes abre
+**duas janelas iguais**. O risco real não é a janela em si, é digitar/confirmar na errada —
+e aí a tela abre no lugar errado, ou não abre. O script agora:
 
-- fecha qualquer janela extra de **Selecione um Programa** antes de cada clique;
-- ao abrir uma aba, mantém uma janela, fecha as duplicatas e tenta de novo;
-- se a tela do Processamento sumir, reabre com Ctrl+L → F3 até `tentativas_tela` vezes;
+- só considera janelas **do processo do ERP que está sendo usado** (pode haver duas
+  instâncias abertas; nunca mexe na da outra);
+- entre as janelas iguais, prefere **a que está em primeiro plano** (a que acabou de aparecer);
+- fecha a extra **sem clique de mouse** — usa o padrão de invocação do botão Fechar e o
+  `Window.Close` do Windows. Antes usava clique em coordenada, que podia cair na janela por
+  cima e deixar tudo mais confuso;
+- **confirma que o texto da pesquisa entrou no campo** da janela escolhida antes de clicar em
+  Abrir Programa. Se não entrou, traz a janela para a frente e escreve de novo;
+- ao abrir uma aba, mantém uma janela, fecha as duplicatas e tenta de novo até `tentativas_tela` vezes;
 - registra no log `janela(s) extra(s) ... fechada(s)`, `tentativa X/3` e o texto das mensagens
   do ERP (por exemplo, “Nenhum registro marcado”).
+
+Logo depois de uma tela abrir, o Windows ainda diz por ~0,4 s que a aba ativa é a anterior
+(por exemplo, “Monitoramento da Replicação”). Por isso o programa **confirma qual aba está ativa
+antes de digitar**, em vez de assumir. Se não conseguir confirmar, ele **não digita** — preferir
+falhar o dia é melhor do que lançar os dados na tela errada.
 
 Se mesmo assim o ERP insistir, feche as janelas de pesquisa manualmente e rode a opção
 **Continuar**; o trabalho não perde o que já foi baixado.

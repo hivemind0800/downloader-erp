@@ -1,4 +1,6 @@
 # Dados locais do operador (nunca versionar)
+# Tudo o que o programa grava fica em dados-baixador/
+dados-baixador/
 config.json
 estado.json
 progresso.json

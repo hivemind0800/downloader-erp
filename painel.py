@@ -975,6 +975,14 @@ class Painel:
         self.validar_var = tk.BooleanVar(
             value=bool(getattr(self.cfg, "conferir_antes_continuar", True))
         )
+        # Modo insistente: espera e recomeca sozinho enquanto faltar dia.
+        self.insistente_var = tk.BooleanVar(
+            value=bool(getattr(self.cfg, "modo_insistente", False))
+        )
+        # Aviso flutuante do modo trabalho (toast transparente e movel).
+        self.toast_var = tk.BooleanVar(
+            value=bool(getattr(self.cfg, "aviso_flutuante", True))
+        )
         self.trabalho_var = tk.StringVar()
         # Empresa/filial dentro da instancia. Lista vazia = todas.
         self.empresa_novo_var = tk.StringVar()
@@ -1388,7 +1396,7 @@ class Painel:
         # As acoes ficam na linha do seletor (acima). Aqui so as opcoes.
         acoes = tb.Frame(trab)
         acoes.grid(row=5, column=0, sticky="ew")
-        acoes.columnconfigure(1, weight=1)
+        acoes.columnconfigure(2, weight=1)
         chk_validar = tb.Checkbutton(
             acoes, text="Validar antes de continuar", variable=self.validar_var,
         )
@@ -1397,15 +1405,27 @@ class Painel:
             acoes, text="Manter painel em foco", variable=self.foco_var,
         )
         chk_foco.grid(row=0, column=1, sticky="w", padx=(14, 0), pady=(8, 0))
+        chk_insistente = tb.Checkbutton(
+            acoes, text="Modo insistente (recomeça sozinho)",
+            variable=self.insistente_var,
+        )
+        chk_insistente.grid(row=0, column=2, sticky="w", padx=(14, 0), pady=(8, 0))
+        self._tip(
+            chk_insistente,
+            "Quando uma rodada terminar com dias faltando, espera 5 minutos "
+            "e recomeça sozinho — até o trabalho terminar. Para quando o ERP "
+            "perde o login. Use Parar/F12 para interromper a espera.",
+        )
 
         # "Parar / Abortar" ja existia como self.parar: so trocou o visual.
         self.btn_parar = tb.Button(
             acoes, text="Parar / Abortar", command=self.parar, state="disabled",
             bootstyle="danger",
         )
-        self.btn_parar.grid(row=0, column=2, sticky="e", pady=(8, 0))
+        self.btn_parar.grid(row=0, column=3, sticky="e", pady=(8, 0))
 
-        for campo in (e_de, e_ate, self.combo, chk_validar, chk_foco):
+        for campo in (e_de, e_ate, self.combo, chk_validar, chk_foco,
+                      chk_insistente):
             self._travar(campo)
         for botao in (self.btn_periodo, b_atualizar, b_exportar,
                       self.btn_continuar, self.btn_retentar,
@@ -1530,6 +1550,42 @@ class Painel:
         self._tip(
             spin_aviso, "Quanto tempo o aviso conta antes de o robô começar."
         )
+
+        # Aviso flutuante (toast): transparencia e ligar/desligar.
+        linha_toast = tb.Frame(aviso_lf)
+        linha_toast.pack(side="left", padx=(14, 0))
+        chk_toast = tb.Checkbutton(
+            linha_toast, text="Aviso flutuante",
+            variable=self.toast_var,
+        )
+        chk_toast.pack(side="left")
+        self._tip(
+            chk_toast,
+            "Janela pequena, transparente e sempre por cima, mostrando o que "
+            "o robô está fazendo. Pode ser arrastada para qualquer canto da "
+            "tela; a posição fica salva.",
+        )
+        self.toast_alfa_var = tk.DoubleVar(
+            value=float(
+                getattr(self.cfg, "aviso_flutuante_transparencia", 0.85)
+            )
+        )
+        spin_toast = tb.Spinbox(
+            linha_toast, from_=0.3, to=1.0, increment=0.05, width=5,
+            textvariable=self.toast_alfa_var, format="%.2f",
+        )
+        spin_toast.pack(side="left", padx=(8, 3))
+        tb.Label(
+            linha_toast, text="opacidade", bootstyle="secondary",
+            style="Dica.TLabel",
+        ).pack(side="left")
+        self._tip(
+            spin_toast,
+            "0,30 = bem transparente; 1,00 = opaco. O texto continua legível "
+            "nos dois casos.",
+        )
+        for campo_toast in (chk_toast, spin_toast):
+            self._travar(campo_toast)
 
         acoes_cfg = tb.Frame(cfg)
         acoes_cfg.grid(row=3, column=0, columnspan=5, sticky="ew", pady=(8, 0))
@@ -2333,12 +2389,20 @@ class Painel:
         )
         cfg.log_detalhado = bool(self.log_detalhado_var.get())
         cfg.conferir_antes_continuar = bool(self.validar_var.get())
+        cfg.modo_insistente = bool(self.insistente_var.get())
         cfg.modo_trabalho = bool(self.modo_trabalho_var.get())
         try:
             minutos = max(1, min(30, int(self.aviso_var.get())))
         except Exception:
             minutos = 1
         cfg.modo_trabalho_aviso = minutos * 60
+        cfg.aviso_flutuante = bool(self.toast_var.get())
+        try:
+            cfg.aviso_flutuante_transparencia = max(
+                0.3, min(1.0, float(self.toast_alfa_var.get()))
+            )
+        except Exception:
+            cfg.aviso_flutuante_transparencia = 0.85
         # O repositorio de atualizacao e fixo no programa (versao.py), nao vai
         # para o config.json: assim todas as instalacoes usam a mesma fonte.
         cfg.atualizacao_auto = bool(self.atu_auto_var.get())
@@ -3174,6 +3238,8 @@ class Painel:
         args = ["--trabalho", str(t.json_path), "--limite", str(lote)]
         if not self.validar_var.get():
             args.append("--sem-conferir")
+        if self.insistente_var.get():
+            args.append("--insistente")
         self._rodar(
             args,
             f"continuar {self._nome_trabalho(t)} ({lote or 'todos'})",
@@ -3217,6 +3283,8 @@ class Painel:
             return
         args = ["--trabalho", str(t.json_path), "--falhas",
                 "--limite", str(lote)]
+        if self.insistente_var.get():
+            args.append("--insistente")
         self._rodar(
             args,
             f"retentar falhas {self._nome_trabalho(t)} ({lote or 'todas'})",
@@ -4050,7 +4118,7 @@ class Painel:
             horas = int(getattr(self.cfg, "atualizacao_intervalo_horas", 24) or 24)
         except Exception:
             horas = 24
-        marco_path = APP_DIR / "logs" / "ultima_verificacao_atualizacao.txt"
+        marco_path = bx.LOG_DIR / "ultima_verificacao_atualizacao.txt"
         try:
             if marco_path.exists():
                 quando = float(marco_path.read_text(encoding="utf-8").strip() or 0)

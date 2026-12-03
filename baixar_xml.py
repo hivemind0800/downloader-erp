@@ -74,16 +74,88 @@ APP_DIR = (
     if getattr(sys, "frozen", False)
     else Path(__file__).resolve().parent
 )
-CONFIG_PATH = APP_DIR / "config.json"
-LOG_DIR = APP_DIR / "logs"
-BACKUP_DIR = APP_DIR / "backups"
-STATE_PATH = APP_DIR / "estado.json"
-PROGRESS_PATH = APP_DIR / "progresso.json"
-TRABALHOS_DIR = APP_DIR / "trabalhos"
-MANIFESTOS_DIR = APP_DIR / "manifestos"
-QUARENTENA_DIR = APP_DIR / "quarentena"
-DIAGNOSTICOS_DIR = APP_DIR / "diagnosticos"
-CONFERENCIAS_DIR = APP_DIR / "conferencias"
+
+# ---------------------------------------------------------------------------
+# Pasta unica de dados
+# ---------------------------------------------------------------------------
+# Tudo o que o programa grava fica dentro de uma pasta so, ao lado do EXE:
+#
+#   dados-baixador/
+#     config.json  estado.json  progresso.json
+#     trabalhos/  manifestos/  conferencias/
+#     logs/  diagnosticos/  quarentena/  backups/
+#
+# Antes eram 9 pastas soltas ao lado do EXE. A migracao abaixo move as antigas
+# para dentro da nova na primeira execucao (move, nao copia).
+DADOS_DIR = APP_DIR / "dados-baixador"
+
+# Pastas antigas (antes da pasta unica) -> movidas para dentro de DADOS_DIR.
+_PASTAS_ANTIGAS = (
+    "trabalhos", "manifestos", "conferencias", "logs",
+    "diagnosticos", "quarentena", "backups",
+)
+_ARQUIVOS_ANTIGOS = ("config.json", "estado.json", "progresso.json")
+
+
+def _migrar_para_pasta_unica() -> None:
+    """Move as pastas/arquivos antigos para DADOS_DIR (uma vez).
+
+    Nunca sobrescreve: se ja existe o destino, o antigo fica onde esta (o
+    operador decide o que fazer). Falhas sao silenciosas de proposito: o
+    programa continua funcionando mesmo sem permissao para mover.
+    """
+    try:
+        DADOS_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
+    for nome in _PASTAS_ANTIGAS:
+        origem = APP_DIR / nome
+        destino = DADOS_DIR / nome
+        try:
+            if not origem.is_dir() or destino.exists():
+                continue
+            # Se o destino nao existe, move a pasta inteira de uma vez.
+            shutil.move(str(origem), str(destino))
+        except Exception:
+            # Fallback: junta arquivo por arquivo sem sobrescrever.
+            try:
+                destino.mkdir(parents=True, exist_ok=True)
+                for item in origem.iterdir():
+                    alvo = destino / item.name
+                    if not alvo.exists():
+                        shutil.move(str(item), str(alvo))
+                try:
+                    origem.rmdir()
+                except OSError:
+                    pass
+            except Exception:
+                pass
+    for nome in _ARQUIVOS_ANTIGOS:
+        origem = APP_DIR / nome
+        destino = DADOS_DIR / nome
+        try:
+            if origem.is_file() and not destino.exists():
+                shutil.move(str(origem), str(destino))
+        except Exception:
+            pass
+
+
+try:
+    _migrar_para_pasta_unica()
+except Exception:
+    pass
+
+CONFIG_PATH = DADOS_DIR / "config.json"
+LOG_DIR = DADOS_DIR / "logs"
+BACKUP_DIR = DADOS_DIR / "backups"
+STATE_PATH = DADOS_DIR / "estado.json"
+PROGRESS_PATH = DADOS_DIR / "progresso.json"
+TRABALHOS_DIR = DADOS_DIR / "trabalhos"
+MANIFESTOS_DIR = DADOS_DIR / "manifestos"
+QUARENTENA_DIR = DADOS_DIR / "quarentena"
+DIAGNOSTICOS_DIR = DADOS_DIR / "diagnosticos"
+CONFERENCIAS_DIR = DADOS_DIR / "conferencias"
+
 
 def recurso_app(nome: str) -> Path:
     """Localiza um arquivo de apoio tanto no fonte quanto no EXE (onefile)."""
@@ -110,6 +182,13 @@ MESES_ABREV = ["", "JAN", "FEV", "MAR", "ABR", "MAI", "JUN",
 WM_MDIGETACTIVE = 0x0229
 WM_MDIACTIVATE = 0x0222
 SW_RESTORE = 9
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+# AutomationId das telas do Processamento (MDI filho). As telas sao janelas
+# Win32 de verdade dentro do MDICLIENT, entao da para localiza-las por
+# `EnumChildWindows` (~0,05 ms) em vez de varrer a arvore de UI Automation
+# (~480 ms por varredura: cada GetChildren() custa ~150 ms no ERP).
+AUTOMATION_FORM_LOTE = "FormLoteNFe"
 
 
 # ---------------------------------------------------------------------------
@@ -548,6 +627,68 @@ def checar_aborto() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Modo insistente (espera e recomeca sozinho)
+# ---------------------------------------------------------------------------
+
+def _fmt_espera(segundos: float) -> str:
+    """ '5 min', '1 h 20 min', '45 s' — texto curto para logs/avisos."""
+    s = int(max(0, segundos))
+    if s < 60:
+        return f"{s} s"
+    m, s = divmod(s, 60)
+    if m < 60:
+        return f"{m} min" if not s else f"{m} min {s} s"
+    h, m = divmod(m, 60)
+    return f"{h} h" if not m else f"{h} h {m} min"
+
+
+def esperar_insistente(
+    segundos: float,
+    log: "Log",
+    motivo: str = "",
+    *,
+    publicar_cada: float = 30.0,
+) -> None:
+    """Espera `segundos` antes da proxima rodada do modo insistente.
+
+    A espera e ABORTAVEL: F12 / Parar levantamm `Abortado` na hora (o
+    `checar_aborto` e chamado a cada segundo), entao o operador nunca fica
+    preso esperando os 5 minutos. O painel recebe o tempo restante para
+    mostrar na barra de status.
+    """
+    total = max(0.0, float(segundos))
+    if total <= 0:
+        # Mesmo com espera zero, respeita um Parar que tenha chegado agora.
+        checar_aborto()
+        return
+    log.info(
+        f"Modo insistente: esperando {_fmt_espera(total)}"
+        + (f" ({motivo})" if motivo else "")
+        + " antes de recomecar. Use Parar/F12 para interromper."
+    )
+    sinal_painel(
+        "esperando",
+        f"Modo insistente: recomeca em {_fmt_espera(total)}"
+        + (f" ({motivo})" if motivo else ""),
+    )
+    fim = time.time() + total
+    proximo_aviso = 0.0
+    while True:
+        checar_aborto()
+        restante = fim - time.time()
+        if restante <= 0:
+            break
+        if restante >= proximo_aviso:
+            sinal_painel(
+                "esperando",
+                f"Modo insistente: recomeca em {_fmt_espera(restante)}"
+                + (f" ({motivo})" if motivo else ""),
+            )
+            proximo_aviso = restante - max(5.0, float(publicar_cada))
+        time.sleep(min(0.25, restante))
+
+
+# ---------------------------------------------------------------------------
 # Console (mostrar o progresso na tela)
 # ---------------------------------------------------------------------------
 
@@ -676,7 +817,18 @@ def sinal_painel(estado: str, texto: str = "", **extra) -> None:
     `extra` (ex.: progresso={...}) vai junto para o painel mostrar o andamento.
     """
     global _PAINEL_ESTADO, _PAINEL_TEXTO
+    # O aviso flutuante (toast) do modo trabalho espelha os mesmos estados e
+    # textos, mas funciona tambem no console (sem BAIXADOR_PAINEL_STATUS).
+    _espelhar_no_toast(estado, texto)
     if not PAINEL_STATUS_PATH:
+        return
+    # No modo insistente, as rodadas intermediarias nao devem dizer "fim":
+    # o painel acharia que o programa acabou (e roubaria o foco) entre as
+    # rodadas. Se o programa realmente parou, `estado` nao sera "fim" e nada
+    # e publicado; o "fim" de verdade vem do laco, que desliga INSISTINDO.
+    if estado == "fim" and INSISTINDO:
+        _PAINEL_ESTADO = estado
+        _PAINEL_TEXTO = texto
         return
     _PAINEL_ESTADO = estado
     _PAINEL_TEXTO = texto
@@ -731,6 +883,11 @@ def limpar_progresso_painel() -> None:
 # Ligado por main() a partir do config/--modo-trabalho. Enquanto estiver ligado,
 # nenhuma janela deste processo rouba o foco do operador.
 MODO_TRABALHO_ATIVO = False
+
+# Ligado enquanto o modo insistente roda varias rodadas: cada rodada NAO deve
+# publicar "fim" no painel (senao ele acharia que o programa terminou entre as
+# rodadas). O "fim" verdadeiro e publicado quando o laco insistente para.
+INSISTINDO = False
 
 # Revezamento: True = o operador esta com o PC (o robo devolveu o controle).
 _PC_LIBERADO = True
@@ -966,8 +1123,411 @@ def avisar_uso_do_pc(cfg, log, detalhe: str = "") -> None:
     log.info("Modo trabalho: o robo vai usar o computador agora.")
 
 
+_TOAST: Optional["_Toast"] = None
+_TOAST_LOCK = threading.Lock()
+
+# Estado do painel -> tipo visual do toast.
+_TOAST_TIPO_POR_ESTADO = {
+    "salvando": "salvando",
+    "erp": "trabalhando",
+    "liberado": "liberado",
+    "esperando": "esperando",
+    "aviso": "aviso",
+    "fim": "ok",
+}
+
+
+def _espelhar_no_toast(estado: str, texto: str) -> None:
+    """Leva o mesmo estado do painel para o aviso flutuante (se ligado).
+
+    Fica aqui (e nao em `sinal_painel`) para o toast funcionar tambem no
+    console, onde nao existe painel nem BAIXADOR_PAINEL_STATUS.
+    """
+    toast = _TOAST
+    if toast is None or not texto:
+        return
+    tipo = _TOAST_TIPO_POR_ESTADO.get(estado)
+    if tipo is None:
+        return
+    toast.atualizar(texto, tipo)
+
+
+_TOAST_SCRIPT = r'''
+"""Janela flutuante (toast) do modo trabalho — roda em PROCESSO separado.
+
+Por que um processo separado: criar `tk.Tk()` fora da thread principal do
+processo faz o Tcl abortar no encerramento ("Tcl_AsyncDelete: async handler
+deleted by the wrong thread"). Num processo proprio o problema nao existe e,
+de quebra, o toast nao e' afetado pelo trabalho pesado da automacao.
+
+Conversa com o programa principal por STDIN: cada linha e'
+    <tipo>|<texto>
+O processo morre sozinho quando o STDIN fecha (o pai terminou).
+"""
+import json
+import sys
+import threading
+
+CORES = {
+    "trabalhando": ("#7c2d12", "#fed7aa", "#fdba74"),
+    "salvando": ("#1e3a8a", "#dbeafe", "#93c5fd"),
+    "liberado": ("#065f46", "#d1fae5", "#a7f3d0"),
+    "esperando": ("#4c1d95", "#ede9fe", "#c4b5fd"),
+    "erro": ("#7f1d1d", "#fecaca", "#fca5a5"),
+    "ok": ("#14532d", "#dcfce7", "#86efac"),
+    "aviso": ("#78350f", "#fde68a", "#fbbf24"),
+}
+
+ALFA = 0.85
+POSICAO = None
+ARQUIVO_POSICAO = None
+LARGURA = 396
+
+
+def _ler_posicao():
+    global POSICAO
+    if not ARQUIVO_POSICAO:
+        return None
+    try:
+        with open(ARQUIVO_POSICAO, "r", encoding="utf-8") as f:
+            dados = json.load(f)
+        pos = dados.get("_toast_posicao")
+        if isinstance(pos, list) and len(pos) == 2:
+            return int(pos[0]), int(pos[1])
+    except Exception:
+        pass
+    return None
+
+
+def _salvar_posicao(x, y):
+    if not ARQUIVO_POSICAO:
+        return
+    try:
+        dados = {}
+        try:
+            with open(ARQUIVO_POSICAO, "r", encoding="utf-8") as f:
+                dados = json.load(f)
+        except Exception:
+            dados = {}
+        if not isinstance(dados, dict):
+            dados = {}
+        dados["_toast_posicao"] = [int(x), int(y)]
+        with open(ARQUIVO_POSICAO, "w", encoding="utf-8") as f:
+            json.dump(dados, f, indent=2, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def main():
+    global ALFA, POSICAO, ARQUIVO_POSICAO
+
+    # Primeira linha: JSON com as opcoes (antes do primeiro texto).
+    try:
+        cfg_txt = sys.stdin.readline()
+        if cfg_txt.strip():
+            opcoes = json.loads(cfg_txt)
+            ALFA = max(0.3, min(1.0, float(opcoes.get("alfa") or 0.85)))
+            ARQUIVO_POSICAO = opcoes.get("arquivo_posicao") or None
+            POSICAO = _ler_posicao()
+    except Exception:
+        pass
+
+    import tkinter as tk
+
+    raiz = tk.Tk()
+    raiz.overrideredirect(True)
+    raiz.resizable(False, False)
+    try:
+        raiz.attributes("-topmost", True)
+    except Exception:
+        pass
+    try:
+        raiz.attributes("-alpha", ALFA)
+    except Exception:
+        pass
+
+    fundo, principal, secundaria = CORES["trabalhando"]
+    caixa = tk.Frame(raiz, bg=fundo, padx=14, pady=10)
+    caixa.pack(fill="both", expand=True)
+
+    topo = tk.Frame(caixa, bg=fundo)
+    topo.pack(fill="x")
+    tk.Label(
+        topo, text="BAIXADOR", bg=fundo, fg=secundaria,
+        font=("Segoe UI", 7, "bold"),
+    ).pack(side="left")
+    titulo = tk.Label(
+        caixa, text="Iniciando...", bg=fundo, fg=principal,
+        font=("Segoe UI", 10, "bold"),
+        wraplength=LARGURA - 40, justify="left", anchor="w",
+    )
+    titulo.pack(fill="x", pady=(3, 0))
+    rodape = tk.Label(
+        caixa, text="pode arrastar esta janela", bg=fundo, fg=secundaria,
+        font=("Segoe UI", 7, "italic"), anchor="w",
+    )
+    rodape.pack(fill="x", pady=(5, 0))
+    barra = tk.Frame(raiz, bg=fundo, height=3)
+    barra.pack(fill="x", side="bottom")
+
+    if POSICAO:
+        x, y = POSICAO
+    else:
+        try:
+            sw = raiz.winfo_screenwidth()
+        except Exception:
+            sw = 1366
+        x, y = max(0, sw - LARGURA - 30), 40
+    raiz.geometry(f"{LARGURA}x100+{x}+{y}")
+    raiz.update_idletasks()
+    altura = max(88, raiz.winfo_reqheight())
+    raiz.geometry(f"{LARGURA}x{altura}+{x}+{y}")
+
+    # Arrastar: vale em qualquer ponto da janela.
+    estado = {"inicio": None}
+
+    def arrastar_inicio(evento):
+        estado["inicio"] = (evento.x_root, evento.y_root)
+
+    def arrastar_mover(evento):
+        try:
+            x0, y0 = estado["inicio"] or (evento.x_root, evento.y_root)
+            dx = evento.x_root - x0
+            dy = evento.y_root - y0
+            x = raiz.winfo_x() + dx
+            y = raiz.winfo_y() + dy
+            raiz.geometry(f"+{max(0, x)}+{max(0, y)}")
+            estado["inicio"] = (evento.x_root, evento.y_root)
+        except Exception:
+            pass
+
+    def arrastar_fim(_evento):
+        try:
+            x = raiz.winfo_x()
+            y = raiz.winfo_y()
+            _salvar_posicao(x, y)
+            rodape.configure(text="pode arrastar · posicao salva")
+            raiz.after(
+                2500,
+                lambda: rodape.configure(text="pode arrastar esta janela"),
+            )
+        except Exception:
+            pass
+
+    for alvo in (raiz, caixa, topo, titulo, rodape):
+        alvo.bind("<ButtonPress-1>", arrastar_inicio)
+        alvo.bind("<B1-Motion>", arrastar_mover)
+        alvo.bind("<ButtonRelease-1>", arrastar_fim)
+
+    # Le os textos numa thread e aplica na thread do tk via after().
+    def aplicar(tipo, texto):
+        fundo, principal, secundaria = CORES.get(tipo) or CORES["trabalhando"]
+        try:
+            caixa.configure(bg=fundo)
+            topo.configure(bg=fundo)
+            titulo.configure(text=texto, bg=fundo, fg=principal)
+            rodape.configure(bg=fundo, fg=secundaria)
+            barra.configure(bg=fundo)
+        except Exception:
+            pass
+
+    def ler_stdin():
+        while True:
+            try:
+                linha = sys.stdin.readline()
+            except Exception:
+                linha = ""
+            if not linha:
+                # O pai fechou a entrada: encerra a janela.
+                try:
+                    raiz.after(0, raiz.destroy)
+                except Exception:
+                    pass
+                return
+            linha = linha.rstrip("\n")
+            if not linha:
+                continue
+            tipo, _, texto = linha.partition("|")
+            try:
+                raiz.after(0, aplicar, tipo.strip(), texto.strip())
+            except Exception:
+                return
+
+    threading.Thread(target=ler_stdin, daemon=True).start()
+    raiz.mainloop()
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+class _Toast:
+    """Aviso flutuante do modo trabalho, em processo separado.
+
+    Transparente, sempre por cima e arrastavel; a posicao escolhida fica
+    salva em `estado.json`. Roda num processo proprio porque `tk.Tk` fora da
+    thread principal faz o Tcl abortar no fim do programa
+    ("Tcl_AsyncDelete: async handler deleted by the wrong thread").
+    """
+
+    def __init__(self, cfg, log, texto: str, tipo: str = "trabalhando"):
+        self.cfg = cfg
+        self.log = log
+        self._texto = str(texto or "")
+        self._tipo = tipo if tipo in _TOAST_TIPOS else "trabalhando"
+        self._proc: Optional[subprocess.Popen] = None
+        self._lock = threading.Lock()
+
+    def iniciar(self) -> bool:
+        """Sobe o processo do toast. Devolve False se nao der."""
+        try:
+            self._proc = subprocess.Popen(
+                [*_comando_toast()],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception as exc:
+            self.log.warn(f"Nao consegui abrir o aviso flutuante: {exc}")
+            return False
+        try:
+            alfa = float(
+                getattr(self.cfg, "aviso_flutuante_transparencia", 0.85)
+            )
+        except Exception:
+            alfa = 0.85
+        cabeçalho = json.dumps({
+            "alfa": alfa,
+            "arquivo_posicao": str(STATE_PATH),
+        }, ensure_ascii=False)
+        try:
+            self._escrever(cabeçalho)
+            self._escrever(f"{self._tipo}|{self._texto}")
+        except Exception:
+            pass
+        return True
+
+    def _escrever(self, linha: str) -> None:
+        with self._lock:
+            proc = self._proc
+            if proc is None or proc.poll() is not None:
+                return
+            try:
+                assert proc.stdin is not None
+                proc.stdin.write(linha + "\n")
+                proc.stdin.flush()
+            except Exception:
+                pass
+
+    def atualizar(self, texto: str, tipo: Optional[str] = None) -> None:
+        """Troca o texto/tipo (thread-safe: so escreve no STDIN)."""
+        self._texto = str(texto or "")
+        if tipo and tipo in _TOAST_TIPOS:
+            self._tipo = tipo
+        if self._texto:
+            self._escrever(f"{self._tipo}|{self._texto}")
+
+    def fechar(self) -> None:
+        """Fecha o toast (fecha o STDIN; o processo termina sozinho)."""
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+_TOAST_TIPOS = {
+    "trabalhando", "salvando", "liberado", "esperando", "erro", "ok", "aviso",
+}
+
+
+def _comando_toast() -> list[str]:
+    """Comando que sobe o toast.
+
+    No fonte (python.exe) da para usar `-c` com um trecho de codigo. No EXE
+    `sys.executable` e o proprio BaixadorXML.exe, que nao aceita `-c` — por
+    isso ele ganhou a opcao escondida `--toast` (ver `main`).
+    """
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--toast"]
+    codigo = (
+        "import sys;"
+        "sys.path.insert(0, r'" + str(APP_DIR) + "');"
+        "import baixar_xml as bx;"
+        "bx._toast_processo_main()"
+    )
+    return [sys.executable, "-c", codigo]
+
+
+def _toast_processo_main() -> None:
+    """Ponto de entrada do processo do toast (executa `_TOAST_SCRIPT`)."""
+    codigo = compile(_TOAST_SCRIPT, "<toast>", "exec")
+    escopo = {"__name__": "__toast__"}
+    exec(codigo, escopo)
+    escopo["main"]()
+
+
+def iniciar_aviso_flutuante(cfg, log, texto: str = "Preparando...") -> None:
+    """Liga o toast (se configurado no modo trabalho). Nao falha o programa."""
+    global _TOAST
+    if not modo_trabalho_ligado(cfg):
+        return
+    if not bool(getattr(cfg, "aviso_flutuante", True)):
+        return
+    with _TOAST_LOCK:
+        if _TOAST is not None:
+            _TOAST.atualizar(texto)
+            return
+        toast = _Toast(cfg, log, texto)
+        if toast.iniciar():
+            _TOAST = toast
+            log.info("Modo trabalho: aviso flutuante ligado (arrastavel).")
+        else:
+            log.warn("Modo trabalho: nao consegui ligar o aviso flutuante.")
+
+
+def atualizar_aviso_flutuante(texto: str, tipo: Optional[str] = None) -> None:
+    """Muda o texto do toast, se ele estiver ligado."""
+    toast = _TOAST
+    if toast is not None:
+        toast.atualizar(texto, tipo)
+
+
+def fechar_aviso_flutuante() -> None:
+    """Fecha o toast (no fim da execucao)."""
+    global _TOAST
+    with _TOAST_LOCK:
+        toast = _TOAST
+        _TOAST = None
+    if toast is not None:
+        toast.fechar()
+
+
 def avisar_pc_liberado(cfg, log, texto: str = "Pode usar o computador") -> None:
-    """Aviso curto (nao bloqueante) de que o robo devolveu o mouse/teclado."""
+    """Aviso curto (nao bloqueante) de que o robo devolveu o mouse/teclado.
+
+    Com o aviso flutuante ligado, so troca o texto do toast (ele continua na
+    tela e nao e' fechado). Sem toast, mostra o balao desenhado por um
+    PROCESSO separado — nunca `tk.Tk` numa thread do processo principal, que
+    faz o Tcl abortar no encerramento.
+    """
     global _PC_LIBERADO, _LIBERADO_EM
     if not modo_trabalho_ligado(cfg):
         return
@@ -977,66 +1537,87 @@ def avisar_pc_liberado(cfg, log, texto: str = "Pode usar o computador") -> None:
     _LIBERADO_EM = time.time()
     log.info(f"Modo trabalho: {texto}.")
     sinal_painel("liberado", texto)
+    if _TOAST is not None:
+        _beep(1)
+        return
 
     def _mostrar() -> None:
-        if not _UI_LOCK.acquire(timeout=1.0):
-            return          # o aviso de inicio esta na tela; nao empilha
         _beep(1)
-        raiz = None
         try:
-            import tkinter as tk
-
-            raiz = tk.Tk()
-            raiz.overrideredirect(True)
-            try:
-                raiz.attributes("-topmost", True)
-            except Exception:
-                pass
-            largura, altura = 470, 104
-            try:
-                sw = raiz.winfo_screenwidth()
-                sh = raiz.winfo_screenheight()
-            except Exception:
-                sw, sh = 1366, 768
-            raiz.geometry(
-                f"{largura}x{altura}+{max(0, sw - largura - 30)}"
-                f"+{max(0, sh - altura - 90)}"
+            cmd = _comando_balao_liberado(texto)
+            subprocess.run(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                timeout=30,
             )
-            caixa = tk.Frame(raiz, bg="#065f46", padx=14, pady=10)
-            caixa.pack(fill="both", expand=True)
-            tk.Label(
-                caixa, text="Pode usar o computador",
-                bg="#065f46", fg="#d1fae5", font=("Segoe UI", 12, "bold"),
-            ).pack(anchor="w")
-            tk.Label(
-                caixa, text=texto, bg="#065f46", fg="#ecfdf5",
-                font=("Segoe UI", 8), wraplength=430, justify="left",
-            ).pack(anchor="w")
-            tk.Label(
-                caixa, text="O robo avisa 1 minuto antes de precisar de novo.",
-                bg="#065f46", fg="#a7f3d0",
-                font=("Segoe UI", 8, "italic"), wraplength=430, justify="left",
-            ).pack(anchor="w", pady=(3, 0))
-            # Fica 15 s na tela e ainda toca um bipe: da tempo de levantar os
-            # olhos do que estava fazendo e ver o aviso.
-            raiz.after(15000, raiz.destroy)
-            raiz.mainloop()
         except Exception:
             pass
-        finally:
-            try:
-                if raiz is not None:
-                    raiz.destroy()
-            except Exception:
-                pass
-            try:
-                _UI_LOCK.release()
-            except Exception:
-                pass
 
     threading.Thread(
         target=_mostrar, name="aviso-pc-liberado", daemon=True
     ).start()
+
+
+def _comando_balao_liberado(texto: str) -> list[str]:
+    """Comando que mostra o balao 'pode usar o computador' (processo separado)."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--toast-liberado", str(texto)]
+    codigo = (
+        "import sys;"
+        "sys.path.insert(0, r'" + str(APP_DIR) + "');"
+        "import baixar_xml as bx;"
+        "bx._balao_liberado_main(sys.argv[1])"
+    )
+    return [sys.executable, "-c", codigo, str(texto)]
+
+
+def _balao_liberado_main(texto: str) -> None:
+    """Janela curta de "pode usar o computador" (roda em processo separado)."""
+    import tkinter as tk
+
+    raiz = tk.Tk()
+    raiz.overrideredirect(True)
+    try:
+        raiz.attributes("-topmost", True)
+    except Exception:
+        pass
+    try:
+        raiz.attributes("-alpha", 0.95)
+    except Exception:
+        pass
+    largura, altura = 470, 110
+    try:
+        sw = raiz.winfo_screenwidth()
+        sh = raiz.winfo_screenheight()
+    except Exception:
+        sw, sh = 1366, 768
+    raiz.geometry(
+        f"{largura}x{altura}+{max(0, sw - largura - 30)}"
+        f"+{max(0, sh - altura - 90)}"
+    )
+    caixa = tk.Frame(raiz, bg="#065f46", padx=14, pady=10)
+    caixa.pack(fill="both", expand=True)
+    tk.Label(
+        caixa, text="Pode usar o computador",
+        bg="#065f46", fg="#d1fae5", font=("Segoe UI", 12, "bold"),
+    ).pack(anchor="w")
+    tk.Label(
+        caixa, text=texto, bg="#065f46", fg="#ecfdf5",
+        font=("Segoe UI", 8), wraplength=430, justify="left",
+    ).pack(anchor="w")
+    tk.Label(
+        caixa, text="O robo avisa antes de precisar de novo.",
+        bg="#065f46", fg="#a7f3d0",
+        font=("Segoe UI", 8, "italic"), wraplength=430, justify="left",
+    ).pack(anchor="w", pady=(3, 0))
+    raiz.after(12000, raiz.destroy)
+    raiz.mainloop()
+    try:
+        raiz.destroy()
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -1406,12 +1987,22 @@ class Config:
     modo_trabalho_aviso: int = 60     # segundos de contagem antes de comecar
     modo_trabalho_prorrogar: int = 60 # quanto cada "Prorrogar" acrescenta
     modo_trabalho_espera_lote: int = 900  # seg. maximos esperando o lote salvar
+    # Aviso flutuante (toast) durante o modo trabalho: mostra no canto da tela
+    # o que a automacao esta fazendo. Transparente e arrastavel pela janela.
+    aviso_flutuante: bool = True
+    aviso_flutuante_transparencia: float = 0.85  # 0.3 = bem transparente
     bloco_modo: str = "dia"           # dia | 7 | 15 | mes (dias por pesquisa/save)
     log_detalhado: bool = False       # False = grava so avisos/erros/resumo
     # Conexao com o ERP: depois de uma queda de canal, espera reconectar e
     # refaz o dia/bloco sozinho, em vez de encerrar a rodada.
     tentativas_reconexao: int = 2     # 0 desliga a retentativa automatica
     espera_reconexao: int = 90        # segundos esperando o ERP voltar
+    # Modo insistente: enquanto sobrarem dias, espera `insistente_espera`
+    # segundos e recomeca a rodada sozinho. Roda ate o trabalho terminar ou o
+    # operador parar (Parar/F12). Limite de horas em 0 = sem limite.
+    modo_insistente: bool = False
+    insistente_espera: int = 300      # 5 minutos entre as rodadas
+    insistente_limite_horas: float = 0  # 0 = insiste ate terminar
     # Atualizacao pelas releases do GitHub (repositorio fixo em versao.py).
     atualizacao_auto: bool = True     # verifica sozinho ao abrir o painel
     atualizacao_canal: str = "estavel"  # estavel | pre
@@ -1543,10 +2134,17 @@ class Config:
             "modo_trabalho_aviso": self.modo_trabalho_aviso,
             "modo_trabalho_prorrogar": self.modo_trabalho_prorrogar,
             "modo_trabalho_espera_lote": self.modo_trabalho_espera_lote,
+            "aviso_flutuante": bool(self.aviso_flutuante),
+            "aviso_flutuante_transparencia": float(
+                self.aviso_flutuante_transparencia
+            ),
             "bloco_modo": normalizar_bloco(self.bloco_modo),
             "log_detalhado": bool(self.log_detalhado),
             "tentativas_reconexao": int(self.tentativas_reconexao),
             "espera_reconexao": int(self.espera_reconexao),
+            "modo_insistente": bool(self.modo_insistente),
+            "insistente_espera": int(self.insistente_espera),
+            "insistente_limite_horas": float(self.insistente_limite_horas),
             "atualizacao_auto": bool(self.atualizacao_auto),
             "atualizacao_canal": str(self.atualizacao_canal or "estavel"),
             "atualizacao_intervalo_horas": int(
@@ -2873,6 +3471,39 @@ class Trabalho:
             dias = dias[:limite]
         return dias
 
+    def concluidos(self) -> list[date]:
+        """Dias realmente resolvidos: OK, JA NA PLANILHA ou SEM REGISTROS.
+
+        O modo insistente para quando este conjunto cobre o periodo inteiro.
+        Dias em FALHA/ABORTADO/PENDENTE continuam faltando.
+        """
+        dias = []
+        for iso, item in self.data.get("dias", {}).items():
+            if item.get("status") in (
+                self.STATUS_OK, self.STATUS_JA, self.STATUS_SEM,
+            ):
+                try:
+                    dias.append(date.fromisoformat(iso))
+                except ValueError:
+                    pass
+        dias.sort()
+        return dias
+
+    def terminou(self) -> bool:
+        """True quando nao falta nenhum dia do periodo (nada em FALHA/PENDENTE).
+
+        Diferente de `pendentes() == []`: aqui os dias do periodo que nem
+        entraram no arquivo (fora da lista) tambem contam como faltando.
+        """
+        if not self.data.get("dias"):
+            # Arquivo sem dias ainda: usa o periodo para decidir.
+            try:
+                return self.inicio() > self.fim()
+            except Exception:
+                return False
+        total = sum(1 for _ in dias_periodo(self.inicio(), self.fim()))
+        return len(self.concluidos()) >= total and not self.pendentes()
+
     def contagem(self) -> dict:
         c = {s: 0 for s in (self.STATUS_PENDENTE, self.STATUS_OK, self.STATUS_FALHA,
                             self.STATUS_ABORTADO, self.STATUS_SEM, self.STATUS_JA)}
@@ -3318,12 +3949,26 @@ class ERP:
         self.aviso_sem_documentos: bool = False
         self.erro_conexao: bool = False
         self.erro_sessao: bool = False
+        # Marca que a rodada parou por sessao/conexao morta (exige login
+        # manual). O modo insistente usa isto para nao insistir em vao.
+        self.sessao_expirada: bool = False
         self.ultimo_erro_dialogo: str = ""
         self.conexao_tentativas: int = 0
         self.exe_path: Optional[Path] = None
         self.log_path: Optional[Path] = None
         self._log_offset: int = 0
         self._erros_catalogados: set[str] = set()
+        # Cache curto das telas abertas: `listar_forms()` varre a arvore do ERP
+        # (caro) e era chamado varias vezes por ciclo de espera.
+        self._cache_forms: Optional[list] = None
+        self._cache_forms_em: float = 0.0
+        # AutomationId do combo Empresa que funcionou nesta sessao. Cada
+        # candidato errado custa o timeout inteiro, entao guardar o certo
+        # economiza ~4 s depois de abrir a tela.
+        self._ids_campo_empresa: list[str] = []
+        # Posicao de cada empresa na lista do combo (indice, rolagens). Evita
+        # refazer o OCR da lista a cada dia/aba so para achar a mesma linha.
+        self._posicao_empresas: dict[str, tuple[int, int]] = {}
         auto.SetGlobalSearchTimeout(5)
         self._config_api()
 
@@ -3678,33 +4323,139 @@ class ERP:
                 return ch
         return None
 
+    def _mdi_hwnd(self) -> int:
+        """hwnd do MDICLIENT do ERP (0 se nao houver).
+
+        Acha por `EnumChildWindows` + classe, que custa microssegundos; o
+        caminho antigo (`_win().GetChildren()`) e uma chamada COM de ~20 ms.
+        """
+        if not self.hwnd:
+            return 0
+        achado = {"h": 0}
+
+        @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        def _cb(hwnd, _lparam):
+            try:
+                cls = ctypes.create_unicode_buffer(64)
+                ctypes.windll.user32.GetClassNameW(
+                    ctypes.c_void_p(hwnd), cls, 64
+                )
+                if "MDICLIENT" in cls.value:
+                    achado["h"] = int(hwnd)
+                    return False  # interrompe
+            except Exception:
+                pass
+            return True
+
+        try:
+            ctypes.windll.user32.EnumChildWindows(
+                ctypes.c_void_p(self.hwnd), _cb, 0
+            )
+        except Exception:
+            return 0
+        return achado["h"]
+
+    def _filhos_mdi(self) -> list[int]:
+        """hwnds das janelas abertas dentro do MDICLIENT (ordem do z-order)."""
+        mdi = self._mdi_hwnd()
+        if not mdi:
+            return []
+        u = ctypes.windll.user32
+        u.GetParent.restype = ctypes.c_void_p
+        u.GetParent.argtypes = [ctypes.c_void_p]
+        out: list[int] = []
+
+        @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        def _cb(hwnd, _lparam):
+            try:
+                if u.GetParent(ctypes.c_void_p(hwnd)) == mdi:
+                    out.append(int(hwnd))
+            except Exception:
+                pass
+            return True
+
+        try:
+            u.EnumChildWindows(ctypes.c_void_p(mdi), _cb, 0)
+        except Exception:
+            return []
+        return out
+
+    def _forms_por_win32(self) -> list:
+        """Telas do Processamento abertas, achadas pela arvore Win32.
+
+        Cada aba do Processamento e uma janela Win32 independente dentro do
+        MDICLIENT, entao da para chegar nelas por `EnumChildWindows` (custo
+        ~0,05 ms) e so confirmar o AutomationId via UI Automation no punhado
+        de janelas encontradas. Antes isso era feito varrendo a arvore inteira
+        do ERP por `GetChildren()`: ~480 ms **por consulta**.
+
+        Devolve objetos de controle (sempre com `.NativeWindowHandle`) ou
+        `None` se o metodo rapido nao se aplica — nesse caso quem chamou deve
+        usar a varredura tradicional.
+        """
+        if not self.hwnd:
+            return None
+        if self._mdi_hwnd() == 0:
+            return []
+        forms = []
+        for hwnd in self._filhos_mdi():
+            try:
+                ctrl = auto.ControlFromHandle(hwnd)
+            except Exception:
+                continue
+            if ctrl is None:
+                continue
+            try:
+                if ctrl.AutomationId == AUTOMATION_FORM_LOTE:
+                    forms.append(ctrl)
+            except Exception:
+                continue
+        forms.sort(key=lambda f: int(f.NativeWindowHandle))
+        return forms
+
     def listar_forms(self):
+        """Telas do Processamento abertas (FormLoteNFe).
+
+        Caminho rapido: `_forms_por_win32()` (~1 ms). So cai na varredura da
+        arvore de UI Automation (~480 ms) se o MDICLIENT nao for encontrado.
+        """
         if not self.hwnd or not auto.ControlFromHandle(self.hwnd):
             self.localizar()
-        return sorted(
-            self._descendentes(self._win(), "FormLoteNFe", 9),
+        forms = self._forms_por_win32()
+        if forms is not None:
+            forms = [f for f in forms if f is not None]
+            self._cache_forms = forms
+            self._cache_forms_em = time.time()
+            return list(forms)
+        forms = sorted(
+            self._descendentes(self._win(), AUTOMATION_FORM_LOTE, 9),
             key=lambda f: int(f.NativeWindowHandle),
         )
+        self._cache_forms = forms
+        self._cache_forms_em = time.time()
+        return forms
 
     def ativar_form(self, form) -> None:
         self.tratar_dialogos()
         alvo = int(form.NativeWindowHandle)
-        m = self.mdi_control()
-        if m:
-            for _ in range(3):
+        mdi_hwnd = self._mdi_hwnd()
+        if mdi_hwnd:
+            for tentativa in range(3):
                 res = ctypes.c_size_t(0)
                 ok = ctypes.windll.user32.SendMessageTimeoutW(
-                    int(m.NativeWindowHandle), WM_MDIACTIVATE,
+                    ctypes.c_void_p(mdi_hwnd), WM_MDIACTIVATE,
                     alvo, 0, 0x0002, 3000,
                     ctypes.byref(res),
                 )
                 if not ok:
                     self.log.warn("WM_MDIACTIVATE nao respondeu; tentando foco direto.")
-                time.sleep(0.35)
-                ativo = self.form_ativo()
-                if ativo is None:
-                    break       # sem leitura confiavel: segue como antes
-                if int(ativo.NativeWindowHandle) == alvo:
+                # Antes dormia 0,35 s fixo; agora confere a cada 30 ms e sai
+                # assim que a aba certa ficou ativa.
+                self._esperar_ate(
+                    lambda: self._aba_ativa(alvo),
+                    limite=0.6, inicial=0.03, maximo=0.12,
+                )
+                if self._aba_ativa(alvo) and self._aba_ativa_estavel(alvo):
                     break
             else:
                 # Uma aba errada ficou ativa. Digitar/clicar agora cairia nela e
@@ -3717,9 +4468,60 @@ class ERP:
             form.SetFocus()
         except Exception:
             pass
-        time.sleep(0.2)
         self.limpar_dialogos_programa()
         self.exigir_foco()
+
+    def _aba_ativa(self, alvo: int) -> bool:
+        """True se a aba `alvo` ja esta ativa no MDI (ou se nao da para saber)."""
+        mdi_hwnd = self._mdi_hwnd()
+        if not mdi_hwnd:
+            return True
+        try:
+            ativo = int(
+                ctypes.windll.user32.SendMessageW(
+                    ctypes.c_void_p(mdi_hwnd), WM_MDIGETACTIVE, 0, 0
+                )
+            )
+        except Exception:
+            return True
+        return ativo == int(alvo)
+
+    def _aba_ativa_estavel(self, alvo: int, janela: float = 0.2) -> bool:
+        """Confirma que a ativacao "colou": a aba continua ativa apos `janela`.
+
+        Uma tela recem-aberta pode roubar a ativacao logo depois do
+        WM_MDIACTIVATE; sem esta conferencia o dia seguinte poderia digitar na
+        aba errada.
+        """
+        fim = time.time() + janela
+        while time.time() < fim:
+            time.sleep(0.05)
+            if not self._aba_ativa(alvo):
+                return False
+        return True
+
+    def garantir_aba_ativa(self, form, limite: float = 3.0) -> bool:
+        """Garante que `form` e a aba ativa do MDI antes de digitar nela.
+
+        Logo depois de abrir uma tela, o `WM_MDIGETACTIVE` pode continuar
+        apontando para a janela ANTERIOR por alguns decimos de segundo. Quem
+        for digitar (datas, pesquisar) precisa da aba certa ativa, senao os
+        dados vao para a tela errada — que e o bug do ERP com duas janelas.
+        """
+        alvo = int(form.NativeWindowHandle)
+        if self._aba_ativa(alvo):
+            return True
+        fim = time.time() + limite
+        while time.time() < fim:
+            try:
+                self.ativar_form(form)
+            except ErroERP as exc:
+                self.log.warn(f"Nao consegui ativar a aba {alvo}: {exc}")
+            if self._esperar_ate(
+                lambda: self._aba_ativa(alvo), limite=0.6, inicial=0.05
+            ):
+                return True
+        return False
 
     def estado_salvamento(self, form) -> tuple[str, bool]:
         b = form.ButtonControl(AutomationId="btnSalvarXml")
@@ -3753,19 +4555,32 @@ class ERP:
             pass
         return dados
 
-    def form_ativo(self):
-        mdi = self.mdi_control()
-        if not mdi:
+    def form_ativo(self, estrito: bool = False):
+        """Tela do Processamento que esta em primeiro plano no MDI.
+
+        Usa o caminho Win32 (`listar_forms` via `EnumChildWindows`) e
+        `WM_MDIGETACTIVE` para saber qual esta ativa: antes isso custava
+        ~500 ms por chamada (varredura da arvore de UI Automation) e era o
+        principal motivo da demora ao apertar Ctrl+L.
+
+        `estrito=True` devolve None quando o MDI nao diz qual aba esta ativa
+        (em vez de chutar a primeira). Quem vai DIGITAR no ERP deve usar o
+        modo estrito: chutar a aba errada gravaria o dia no lugar errado.
+        """
+        mdi_hwnd = self._mdi_hwnd()
+        if not mdi_hwnd:
             return None
         ativo = int(
             ctypes.windll.user32.SendMessageW(
-                ctypes.c_void_p(mdi.NativeWindowHandle), WM_MDIGETACTIVE, 0, 0
+                ctypes.c_void_p(mdi_hwnd), WM_MDIGETACTIVE, 0, 0
             )
         )
         forms = self.listar_forms()
         for f in forms:
             if int(f.NativeWindowHandle) == ativo:
                 return f
+        if estrito:
+            return None
         return forms[0] if forms else None
 
     def _descendentes(self, ctrl, automation_id: str, max_depth: int = 6):
@@ -3786,21 +4601,108 @@ class ERP:
         return out
 
     def _aguardar_form(self, timeout: float = 15.0):
+        """Espera a tela do Processamento aparecer.
+
+        Agora `form_ativo()` custa ~1 ms (Win32/`EnumChildWindows`), entao da
+        para consultar em intervalos curtos e sair no instante em que a tela
+        existe.
+        """
         fim = time.time() + timeout
+        intervalo = 0.05
         while time.time() < fim:
             checar_aborto()
             f = self.form_ativo()
             if f is not None:
                 return f
-            time.sleep(0.5)
+            time.sleep(intervalo)
+            intervalo = min(0.25, intervalo * 1.2)
         return None
+
+    def _talvez_tenha_form(self) -> bool:
+        """Compatibilidade: True se houver janela aberta no MDI."""
+        try:
+            if not self.hwnd:
+                return True
+            mdi = self._mdi_hwnd()
+            if not mdi:
+                return True
+            return bool(self._mdi_tem_filhos(mdi))
+        except Exception:
+            return True
+
+    @staticmethod
+    def _mdi_tem_filhos(mdi_hwnd: int) -> bool:
+        """True se o MDICLIENT tem janelas filhas (Win32, barato)."""
+        try:
+            u = ctypes.windll.user32
+            achou = {"sim": False}
+
+            @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+            def _cb(hwnd, _lparam):
+                achou["sim"] = True
+                return False  # interrompe a enumeracao
+
+            u.EnumChildWindows(ctypes.c_void_p(mdi_hwnd), _cb, 0)
+            return achou["sim"]
+        except Exception:
+            return True
+
+    def _dialogo_e_nosso(self, pid: int) -> bool:
+        """True se a janela pertence ao ERP que estamos automatizando.
+
+        Isso importa porque pode haver MAIS DE UMA instancia do ERP aberta.
+        O dialogo 'Selecione um Programa' e criado pelo proprio processo do
+        ERP (tem o mesmo PID), entao filtrar por PID garante que nunca vamos
+        clicar/escrever numa janela de outra instancia.
+        """
+        if not self.pid:
+            return True        # ainda nao localizamos: nao da para filtrar
+        return int(pid) == int(self.pid)
 
     def _achar_dialogo_programa(self):
         """Retorna (hwnd, pid, titulo) do dialogo 'Selecione um Programa'."""
         for hwnd, pid, cls, titulo in self.enum_windows():
-            if "selecione um programa" in norm_text(titulo):
-                return hwnd, pid, titulo
+            if "selecione um programa" not in norm_text(titulo):
+                continue
+            if not self._dialogo_e_nosso(pid):
+                continue
+            return hwnd, pid, titulo
         return None
+
+    def _esperar_achar_dialogo_programa(self, limite: float = 10.0):
+        """Espera o dialogo 'Selecione um Programa' aparecer.
+
+        `enum_windows()` percorre todas as janelas do sistema; chamar isso em
+        intervalos muito curtos tambem pesa. Aqui comeca com 120 ms e afrouxa
+        ate 400 ms — o dialogo leva alguns segundos, nao precisa de precisao
+        de milissegundos.
+
+        Se houver MAIS DE UMA janela igual (bug do ERP), prefere a que esta em
+        primeiro plano: e nela que o operador acabou de ver o Ctrl+L abrir.
+        """
+        fim = time.time() + limite
+        achar = self._achar_dialogo_programa
+        while time.time() < fim:
+            achado = achar()
+            if achado:
+                return self._dialogo_preferido(achado)
+            time.sleep(0.12)
+        achado = achar()
+        return self._dialogo_preferido(achado) if achado else None
+
+    def _dialogo_preferido(self, achado):
+        """Entre janelas iguais, a que esta em primeiro plano."""
+        hwnd = achado[0]
+        try:
+            fg = self._fg()
+        except Exception:
+            return achado
+        if fg == hwnd:
+            return achado
+        for outro in self.listar_dialogos_programa():
+            if outro[0] == fg:
+                return outro
+        return achado
 
     def _fechar_dialogo_ok(self, dlg, hwnd: int) -> None:
         """Clica em OK/Fechar num dialogo de mensagem do ERP."""
@@ -3820,32 +4722,84 @@ class ERP:
             pass
 
     def _fechar_dialogo_programa(self, hwnd: int) -> None:
-        if not any(h == hwnd for h, _, _, _ in self.enum_windows()):
-            return
+        """Fecha uma janela 'Selecione um Programa'.
+
+        O fechamento NAO usa clique de mouse. Quando o ERP abre o dialogo
+        duas vezes, a janela extra fica SOBRE a outra; um clique em
+        coordenada poderia cair na janela errada, ou o foco voltar para o ERP
+        no meio do caminho. Por isso, em ordem:
+
+          1. `InvokePattern` no botao Fechar (nao mexe no cursor);
+          2. `WindowPattern.Close()` na janela;
+          3. `Esc`, se a janela estiver em primeiro plano.
+
+        Nao devolve nada: quem chamou confere com `_janela_existe`.
+        """
+        # 1) Botao Fechar por InvokePattern (nao mexe no mouse nem no foco).
         try:
             dlg = auto.ControlFromHandle(hwnd)
             btn = dlg.ButtonControl(Name="Fechar")
             if btn.Exists(0.3):
-                btn.Click()
-                self.log.info("Dialogo de programas fechado.")
-                return
+                ip = btn.GetInvokePattern()
+                if ip is not None:
+                    ip.Invoke()
+                    if self._esperar_ate(
+                        lambda: not self._janela_existe(hwnd),
+                        limite=1.0, inicial=0.05,
+                    ):
+                        self.log.info("Dialogo de programas fechado.")
+                        return True
         except Exception:
             pass
+        # 2) Fecha pela janela (padrao Window do UI Automation).
         try:
-            self.trazer_para_frente(hwnd)
-            auto.SendKeys("{Esc}")
+            dlg = auto.ControlFromHandle(hwnd)
+            wp = dlg.GetWindowPattern()
+            if wp is not None:
+                wp.Close()
+                if self._esperar_ate(
+                    lambda: not self._janela_existe(hwnd),
+                    limite=1.0, inicial=0.05,
+                ):
+                    self.log.info("Dialogo de programas fechado (Window.Close).")
+                    return True
         except Exception:
             pass
+        # 3) Ultimo recurso: Esc, mas SO se essa janela estiver na frente.
+        try:
+            if self._fg() == hwnd:
+                auto.SendKeys("{Esc}")
+                self._esperar_ate(
+                    lambda: not self._janela_existe(hwnd),
+                    limite=1.0, inicial=0.05,
+                )
+        except Exception:
+            pass
+
+    @staticmethod
+    def _janela_existe(hwnd: int) -> bool:
+        """True se a janela ainda existe (checagem Win32, barata)."""
+        try:
+            return bool(ctypes.windll.user32.IsWindow(ctypes.c_void_p(hwnd)))
+        except Exception:
+            return False
 
     def listar_dialogos_programa(self) -> list[tuple[int, int, str]]:
         return [
             (h, p, t)
             for h, p, c, t in self.enum_windows()
             if "selecione um programa" in norm_text(t)
+            and self._dialogo_e_nosso(p)
         ]
 
     def limpar_dialogos_programa(self, exceto: Optional[int] = None) -> int:
-        """Fecha janelas extras de 'Selecione um Programa'."""
+        """Fecha janelas extras de 'Selecione um Programa' (sem tocar no mouse).
+
+        E o caso do bug do ERP: o Ctrl+L as vezes abre DUAS janelas iguais.
+        Fechar a extra ANTES de digitar evita escrever na errada (o texto vai
+        para a janela que estiver em primeiro plano). Se sobrar uma, e a que
+        foi mantida (a informada em `exceto`).
+        """
         n = 0
         for hwnd, _, _ in self.listar_dialogos_programa():
             if exceto is not None and hwnd == exceto:
@@ -4196,20 +5150,32 @@ class ERP:
         )
         ultimo = ""
         for i in range(1, tentativas + 1):
-            f = self.form_ativo()
-            if f is not None:
-                # A tela ja existe; fecha qualquer pesquisa fantasma por cima.
-                self.limpar_dialogos_programa()
-                self.exigir_foco()
-                return f
+            aberta = self.form_ativo()
+            if aberta is not None:
+                # A tela existe; garante que ela (e nao a anterior) esta
+                # ativa e manda a pesquisa fantasma embora.
+                if self.garantir_aba_ativa(aberta, limite=1.2):
+                    self.limpar_dialogos_programa()
+                    self.exigir_foco()
+                    return aberta
+                ultimo = (
+                    "A tela do Processamento existe, mas nao ficou ativa "
+                    "(outra aba/janela esta na frente)."
+                )
+                self.log.warn(ultimo)
+                if i < tentativas:
+                    continue
             dialogs = self.listar_dialogos_programa()
             if dialogs:
                 self.log.info("Seletor de programas ja estava aberto; usando-o.")
-                self.limpar_dialogos_programa(exceto=dialogs[0][0])
-                self._abrir_programa_no_dialogo(dialogs[0][0])
+                # Se houver duplicata, prefere a que esta na frente e fecha a outra.
+                escolhido = self._dialogo_preferido(dialogs[0])[0]
+                self.limpar_dialogos_programa(exceto=escolhido)
+                self.trazer_para_frente(escolhido)
+                self._abrir_programa_no_dialogo(escolhido)
                 f = self._aguardar_form(15)
                 self.limpar_dialogos_programa()
-                if f is not None:
+                if f is not None and self.garantir_aba_ativa(f, limite=2.0):
                     self.exigir_foco()
                     return f
             else:
@@ -4218,7 +5184,7 @@ class ERP:
             try:
                 f = self.abrir_tela_lote()
                 self.limpar_dialogos_programa()
-                if f is not None:
+                if f is not None and self.garantir_aba_ativa(f, limite=2.0):
                     self.exigir_foco()
                     return f
             except ErroERP as exc:
@@ -4234,52 +5200,195 @@ class ERP:
         )
 
     def _abrir_programa_no_dialogo(self, hwnd: int) -> bool:
-        """No dialogo 'Selecione um Programa', clica no Processamento ou pesquisa."""
-        dlg = auto.ControlFromHandle(hwnd)
-        botoes = []
+        """No dialogo 'Selecione um Programa', abre o Processamento de DF-e.
 
-        def walk(c, d=0):
-            if d > 8:
-                return
+        Antes este metodo levava ~7 s porque:
+          - clicava no campo e apertava 100 backspaces ({BACK 100} = 2,2 s);
+          - digitava o nome letra por letra (~1,4 s);
+          - esperava 1,5 s por um botao "Processamento" que so existe nos
+            atalhos F1..F10 (nunca aparecia, entao sempre gastava o limite).
+        Agora escreve direto no campo (ValuePattern.SetValue), espera a grade
+        filtrar (deteccao barata pelo numero de filhos) e invoca o Abrir
+        Programa — ~1,2 s no total, sem digitacao simulada.
+        """
+        try:
+            dlg = auto.ControlFromHandle(hwnd)
+            if dlg is None:
+                return False
+        except Exception:
+            return False
+
+        campo = None
+        try:
+            e = dlg.EditControl(AutomationId="txtPesquisa")
+            if e.Exists(0.4):
+                campo = e
+        except Exception:
+            campo = None
+
+        if campo is not None and self._pesquisar_e_abrir(dlg, campo, hwnd):
+            return True
+        # Plano B: algum botao/atalho do proprio dialogo que abra o Processamento.
+        try:
+            for b in self._botoes(dlg):
+                if "processamento" in norm_text(getattr(b, "Name", "") or ""):
+                    self.log.info(f"Abrindo pelo botao do dialogo: {b.Name}")
+                    b.Click()
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _pesquisar_e_abrir(self, dlg, campo, hwnd: int = 0) -> bool:
+        """Escreve o nome do programa no filtro e aciona Abrir Programa.
+
+        Confere que o texto chegou no campo antes de acionar o Abrir
+        Programa: com duas janelas iguais abertas (bug do ERP), escrever na
+        errada faria a tela abrir no lugar errado — ou nao abrir. Se o valor
+        nao confirmar, desiste em vez de clicar as cegas.
+        """
+        grid = None
+        try:
+            g = dlg.TableControl(AutomationId="gridControl1")
+            if g.Exists(0.2):
+                grid = g
+        except Exception:
+            grid = None
+
+        def n_linhas() -> int:
+            if grid is None:
+                return -1
             try:
-                if c.ControlTypeName == "ButtonControl":
-                    botoes.append(c)
-                for g in c.GetChildren():
-                    walk(g, d + 1)
+                return len(grid.GetChildren())
+            except Exception:
+                return -1
+
+        def valor_atual() -> str:
+            try:
+                vp = campo.GetValuePattern()
+                return (vp.Value or "").strip() if vp else ""
+            except Exception:
+                return ""
+
+        antes = n_linhas()
+        texto = "Processamento de DF-e em Lote"
+        escrito = False
+        try:
+            vp = campo.GetValuePattern()
+            if vp is not None:
+                if valor_atual() != texto:
+                    vp.SetValue(texto)
+                escrito = True
+        except Exception:
+            escrito = False
+        if not escrito:
+            # Sem ValuePattern: digita mesmo (mais lento, mas funciona).
+            try:
+                campo.Click()
+                auto.SendKeys("{End}", waitTime=0.05)
+                auto.SendKeys("{BACK 60}", waitTime=0.05)
+                auto.SendKeys(texto, interval=0.03, waitTime=0.2)
+                escrito = True
+            except Exception:
+                return False
+
+        # CONFIRMA que o texto esta no campo desta janela. Sem isso, um
+        # dialogo duplicado por cima faz o "Abrir Programa" acionar a janela
+        # errada.
+        #
+        # Quando a janela escolhida nao esta em primeiro plano, o texto pode
+        # ir para a outra. Nesse caso NAO e motivo para abrir uma aba nova:
+        # basta trazer esta para a frente e escrever de novo.
+        for tentativa_texto in range(1, 3):
+            if self._esperar_ate(
+                lambda: "processamento de df-e em lote" in norm_text(valor_atual()),
+                limite=0.6, inicial=0.03, maximo=0.1,
+            ):
+                break
+            if tentativa_texto == 2:
+                self.log.warn(
+                    "O texto de pesquisa nao ficou no campo do seletor de "
+                    "programas (janela duplicada?). Vou tentar de novo."
+                )
+                return False
+            self.log.warn(
+                "O texto de pesquisa nao entrou no seletor; trazendo a janela "
+                "para a frente e escrevendo de novo."
+            )
+            try:
+                if hwnd:
+                    self.trazer_para_frente(hwnd)
+                vp = campo.GetValuePattern()
+                if vp is not None:
+                    vp.SetValue(texto)
             except Exception:
                 pass
 
-        walk(dlg)
-        alvo = next(
-            (x for x in botoes if "processamento" in norm_text(x.Name)), None
-        )
-        if alvo is not None:
-            self.log.info(f"Abrindo pelo botao do dialogo: {alvo.Name}")
-            alvo.Click()
-            return True
-        # fallback: pesquisa no campo do dialogo e Abrir Programa
+        # A grade filtra na hora; se der para ver o numero de linhas, espera
+        # ele mudar em vez de dormir um tempo fixo.
+        if antes > 0:
+            self._esperar_ate(
+                lambda: n_linhas() not in (antes, -1),
+                limite=1.2, inicial=0.03, maximo=0.15,
+            )
+        else:
+            time.sleep(0.25)
+
+        btn = None
         try:
-            e = dlg.EditControl(AutomationId="txtPesquisa")
-            if not e.Exists(0.5):
-                e = None
-            if e is not None:
-                e.Click()
-                time.sleep(0.2)
-                auto.SendKeys("{End}")
-                auto.SendKeys("{BACK 100}", waitTime=0.2)
-                auto.SendKeys(
-                    "Processamento de DF-e em Lote", interval=0.05, waitTime=0.8
-                )
-                time.sleep(0.8)
-                btn = dlg.ButtonControl(AutomationId="btnOK")
-                if btn.Exists(0.5):
-                    btn.Click()
-                else:
-                    auto.SendKeys("{Enter}", waitTime=1.5)
+            b = dlg.ButtonControl(AutomationId="btnOK")
+            if b.Exists(0.3) and b.IsEnabled:
+                btn = b
+        except Exception:
+            btn = None
+        if btn is None:
+            try:
+                # Enter SO com esta janela na frente: com duplicata, o Enter
+                # acionaria a outra.
+                if hwnd and self._fg() not in (0, hwnd):
+                    self.log.warn(
+                        "O seletor de programas perdeu o foco; trazendo para "
+                        "a frente antes de confirmar."
+                    )
+                    self.trazer_para_frente(hwnd)
+                    if hwnd and self._fg() not in (0, hwnd):
+                        return False
+                auto.SendKeys("{Enter}", waitTime=0.15)
                 return True
-        except Exception as exc:
-            self.log.warn(f"Nao consegui pesquisar no dialogo de programas: {exc}")
-        return False
+            except Exception:
+                return False
+        try:
+            ip = btn.GetInvokePattern()
+            if ip is not None:
+                ip.Invoke()
+            else:
+                btn.Click()
+            return True
+        except Exception:
+            try:
+                btn.Click()
+                return True
+            except Exception:
+                return False
+
+    def _botao_processamento_habil(self, dlg):
+        """Botao do Processamento entre os atalhos do dialogo (None se nao houver).
+
+        Mantido por compatibilidade: o dialogo "Selecione um Programa" mostra
+        atalhos F1..F10, mas o Processamento normalmente NAO esta entre eles,
+        por isso a abertura e pela pesquisa (campo `txtPesquisa`).
+        """
+        try:
+            for ch in dlg.GetChildren():
+                try:
+                    if (ch.ControlTypeName == "ButtonControl"
+                            and "processamento" in norm_text(ch.Name or "")):
+                        return ch
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        return None
 
     def abrir_tela_lote(self, timeout: float = 20.0):
         """Abre o Processamento pelo Ctrl+L -> 'Selecione um Programa'."""
@@ -4288,12 +5397,8 @@ class ERP:
         if achado is None:
             self.log.info("Tela nao encontrada; abrindo pelo Ctrl+L...")
             auto.SendKeys("{Ctrl}l")
-            # aguarda o dialogo aparecer (ele pode levar alguns segundos)
-            fim = time.time() + 10
-            while time.time() < fim and achado is None:
-                checar_aborto()
-                time.sleep(0.4)
-                achado = self._achar_dialogo_programa()
+            # aguarda o dialogo aparecer: consulta rapida em vez de 0,4 s fixo
+            achado = self._esperar_achar_dialogo_programa(limite=10.0)
         if achado is None:
             # pode ser que a tela ja tenha aberto por outro caminho
             f = self._aguardar_form(3)
@@ -4305,11 +5410,43 @@ class ERP:
                 "(Ctrl+L nao abriu o 'Selecione um Programa'.)"
             )
         hwnd, _, titulo = achado
-        # Se o Ctrl+L abriu duas janelas, usa uma e fecha as extras.
+        # Se o Ctrl+L abriu duas janelas (bug conhecido do ERP), usa uma e
+        # fecha as extras. Fechar ANTES de digitar e o que garante que a
+        # pesquisa va para a janela que sobrou.
         self.limpar_dialogos_programa(exceto=hwnd)
+        # Depois de fechar a extra, a que sobrou pode ter ficado atras: traz
+        # para a frente, senao o Enter/Pesquisar iria para a janela errada.
+        if self._janela_existe(hwnd):
+            self.trazer_para_frente(hwnd)
+        else:
+            # A que escolhemos sumiu (a extra era a boa): usa a que sobrou.
+            restantes = self.listar_dialogos_programa()
+            if restantes:
+                hwnd, _, titulo = restantes[0]
+                self.trazer_para_frente(hwnd)
         self.log.info(f"Dialogo aberto: {titulo!r}. Selecionando o Processamento...")
-        self._abrir_programa_no_dialogo(hwnd)
-        f = self._aguardar_form(timeout)
+        f = None
+        tentativas_seletor = max(2, int(getattr(self.cfg, "tentativas_tela", 3)))
+        for tentativa in range(1, tentativas_seletor + 1):
+            checar_aborto()
+            # Se ainda houver duplicata, fecha de novo (o ERP pode reabrir).
+            self.limpar_dialogos_programa(exceto=hwnd)
+            self._abrir_programa_no_dialogo(hwnd)
+            f = self._aguardar_form(timeout)
+            if f is not None:
+                break
+            self.log.warn(
+                f"O Processamento nao abriu pelo seletor "
+                f"(tentativa {tentativa}); tentando de novo."
+            )
+            # Recupera o seletor caso ele tenha se fechado/duplicado.
+            restantes = self.listar_dialogos_programa()
+            if restantes:
+                hwnd = restantes[0][0]
+                self.limpar_dialogos_programa(exceto=hwnd)
+                self.trazer_para_frente(hwnd)
+            else:
+                break
         if f is None:
             # ultimo recurso: o F3 funciona com o dialogo aberto
             try:
@@ -4411,11 +5548,7 @@ class ERP:
                 achado = self._achar_dialogo_programa()
                 if achado is None:
                     auto.SendKeys("{Ctrl}l")
-                    fim = time.time() + 12
-                    while time.time() < fim and achado is None:
-                        checar_aborto()
-                        time.sleep(0.4)
-                        achado = self._achar_dialogo_programa()
+                    achado = self._esperar_achar_dialogo_programa(limite=12.0)
                 if achado is None:
                     self.log.warn(
                         f"Nao consegui abrir o seletor de programas "
@@ -4423,10 +5556,13 @@ class ERP:
                     )
                     time.sleep(1)
                     continue
-                # Se abriu duas janelas, mantem uma e fecha as extras.
-                self.limpar_dialogos_programa(exceto=achado[0])
-                self.log.info(f"Abrindo nova aba: {achado[2]!r}")
-                self._abrir_programa_no_dialogo(achado[0])
+                # Se abriu duas janelas (bug do ERP), prefere a da frente,
+                # MANTEM essa e fecha a extra antes de pesquisar.
+                escolhido = self._dialogo_preferido(achado)
+                self.limpar_dialogos_programa(exceto=escolhido[0])
+                self.trazer_para_frente(escolhido[0])
+                self.log.info(f"Abrindo nova aba: {escolhido[2]!r}")
+                self._abrir_programa_no_dialogo(escolhido[0])
                 fim = time.time() + timeout
                 while time.time() < fim:
                     checar_aborto()
@@ -4434,7 +5570,7 @@ class ERP:
                     if len(self.listar_forms()) > antes:
                         break
                 # Fecha a janela usada e qualquer duplicata que tenha aberto.
-                self._fechar_dialogo_programa(achado[0])
+                self._fechar_dialogo_programa(escolhido[0])
                 self.limpar_dialogos_programa()
                 if len(self.listar_forms()) > antes:
                     abriu = True
@@ -4665,18 +5801,30 @@ class ERP:
         )
 
     # ---- empresas -------------------------------------------------------
-    def _campo_empresa(self, form):
+    def _campo_empresa(self, form, timeout: float = 0.2):
         """Localiza o combo "Empresa" da tela do Processamento.
 
         O nome do AutomationId muda entre versoes do ERP, entao tentamos os
         conhecidos e, por ultimo, procuramos pelo rotulo "Empresa" ao lado.
         Devolve None quando nao encontra (o chamador cai no modo manual).
+
+        `timeout` e quanto esperar pelo controle. A tela do Processamento
+        aparece no MDI ANTES de montar os campos: logo depois de abri-la o
+        combo ainda nao existe (leva ~1 s para aparecer). Quem vai usar o
+        campo deve passar um timeout maior.
         """
+        # Tenta primeiro o id que ja funcionou antes, depois os candidatos.
+        ids = list(self._ids_campo_empresa)
         for aid in ("lookUpEditEmpresa", "cmbEmpresa", "comboBoxEmpresa",
                     "lookUpEditEmpresas", "comboEmpresa"):
+            if aid not in ids:
+                ids.append(aid)
+        for aid in ids:
             try:
                 c = form.ComboBoxControl(AutomationId=aid)
-                if c.Exists(0.2):
+                if c.Exists(timeout):
+                    # Guarda o id que funcionou para as proximas chamadas.
+                    self._ids_campo_empresa = [aid]
                     return c
             except Exception:
                 pass
@@ -4689,6 +5837,48 @@ class ERP:
         except Exception:
             pass
         return None
+
+    def _tela_tem_campos(self, form) -> bool:
+        """Checagem BARATA de que a tela ja montou os controles.
+
+        O MDI mostra a janela da tela ANTES de criar os campos, e perguntar
+        pelo combo custa o timeout inteiro (~0,6 s por candidato errado)
+        quando ele ainda nao existe. Aqui procuramos o cabecalho pela arvore
+        rasa: `form.GetChildren()` custa ~4 ms e a segunda camada ~10 ms,
+        entao achar um `PaneControl`/`GroupControl` filho ja indica que a
+        tela montou (a janela vazia nao tem filhos).
+        """
+        try:
+            if not form.GetChildren():
+                return False
+            for ch in form.GetChildren():
+                if ch.ControlTypeName in (
+                    "PaneControl", "GroupControl", "TableControl",
+                    "ComboBoxControl",
+                ):
+                    return True
+            return False
+        except Exception:
+            return True
+
+    def aguardar_tela_pronta(self, form, timeout: float = 15.0) -> bool:
+        """Espera os campos da tela do Processamento existirem de verdade.
+
+        O que aparece primeiro no MDI e a JANELA da tela; os combos e botoes
+        sao criados logo depois (~1 s). Sem essa espera, quem chama
+        `listar_empresas`/`definir_empresa` imediatamente apos abrir a tela
+        recebia "nao encontrei o campo Empresa".
+        """
+        fim = time.time() + timeout
+        while time.time() < fim:
+            checar_aborto()
+            if not self._tela_tem_campos(form):
+                time.sleep(0.1)
+                continue
+            if self._campo_empresa(form, timeout=0.4) is not None:
+                return True
+            time.sleep(0.1)
+        return False
 
     def _combos(self, form, max_depth: int = 8):
         out = []
@@ -4760,8 +5950,20 @@ class ERP:
              desenha a lista num painel WinForms que NAO expoe o texto dos
              itens (confirmado no ERP real: a arvore para num PaneControl
              vazio), entao o OCR e o caminho que realmente funciona.
+
+        A lista e lida com `_ler_lista_inteira`, que usa a barra de rolagem
+        do proprio popup para pular de tela em tela (era uma roda de mouse por
+        linha, ~0,9 s cada).
         """
-        campo = self._campo_empresa(form)
+        # A tela aparece no MDI antes de montar os campos: a checagem barata
+        # (_tela_tem_campos, ~5 ms) evita gastar ~2,9 s procurando o combo
+        # numa janela ainda vazia (cada candidato errado custa ~0,6 s).
+        campo = None
+        if self._tela_tem_campos(form):
+            campo = self._campo_empresa(form, timeout=0.3)
+        if campo is None:
+            self.aguardar_tela_pronta(form, timeout=8.0)
+            campo = self._campo_empresa(form, timeout=0.5)
         if campo is None:
             return [], (
                 "Nao encontrei o campo Empresa nesta tela do ERP. "
@@ -4771,23 +5973,37 @@ class ERP:
         try:
             if self._popup_combo_aberto(form, campo):
                 auto.SendKeys("{Esc}")
-                time.sleep(0.3)
+                self._esperar_ate(
+                    lambda: not self._popup_combo_aberto(form, campo),
+                    limite=0.5, inicial=0.03, maximo=0.15,
+                )
             campo.Click()
-            time.sleep(1.2)
+            # Antes dormia 1,2 s fixo depois do clique; agora espera a lista
+            # abrir de fato (e sai no instante em que ela aparece).
+            self._esperar_ate(
+                lambda: self._popup_combo_aberto(form, campo),
+                limite=2.0, inicial=0.04, maximo=0.2,
+            )
         except Exception as exc:
             return [], f"Nao consegui abrir a lista de empresas: {exc}"
 
         empresas: list[dict] = []
+        pasta = LOG_DIR / "dialogos_erp"
+        pasta.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         try:
             popup = self._popup_do_combo(form, campo)
             if popup is not None:
                 empresas = self._empresas_por_uia(popup)
                 if not empresas:
-                    empresas = self._empresas_por_ocr(popup)
+                    empresas = self._ler_lista_inteira(popup, pasta, stamp)
         finally:
             try:
                 auto.SendKeys("{Esc}")
-                time.sleep(0.3)
+                self._esperar_ate(
+                    lambda: not self._popup_combo_aberto(form, campo),
+                    limite=0.5, inicial=0.03, maximo=0.15,
+                )
             except Exception:
                 pass
         if not empresas:
@@ -4845,6 +6061,170 @@ class ERP:
             empresas.append(info)
         return empresas
 
+    # ---- rolagem pelo thumb da lista ------------------------------------
+    # O popup de empresas tem uma barra de rolagem de verdade no UI
+    # Automation (`ScrollBarControl` com `ThumbControl`). Posicionar o thumb
+    # leva a lista direto a QUALQUER posicao; antes era uma roda de mouse por
+    # linha (~0,9 s cada).
+    #
+    # IMPORTANTE: a posicao do thumb muda a cada captura, entao a geometria
+    # tem que ser lida de novo ANTES de cada arrasto — usar a antiga faz o
+    # press cair fora do thumb e o arrasto nao faz nada.
+    def _geometria_scroll_lista(self, popup) -> Optional[dict]:
+        """Posicao/tamanho da barra de rolagem da lista (None se nao houver)."""
+        try:
+            sb = popup.ScrollBarControl(Name="Vertical")
+            if not sb.Exists(0.15):
+                # Versoes do ERP sem Name: usa a primeira barra vertical.
+                sb = popup.ScrollBarControl()
+                if not sb.Exists(0.1):
+                    return None
+            thumb = None
+            for c in sb.GetChildren():
+                if c.ControlTypeName == "ThumbControl":
+                    thumb = c
+                    break
+            if thumb is None:
+                return None
+            sr = sb.BoundingRectangle
+            tr = thumb.BoundingRectangle
+        except Exception:
+            return None
+        h_thumb = max(1, tr.bottom - tr.top)
+        topo, base = sr.top + 21, sr.bottom - 21   # desconta as setas
+        return {
+            "cx": (sr.left + sr.right) // 2,
+            # curso REAL do thumb: do topo do trilho ate o fim (base - altura)
+            "topo": topo,
+            "curso": max(1, (base - topo) - h_thumb),
+            "h_thumb": h_thumb,
+            # Fracao da lista visivel de uma vez (indica quantas telas ha).
+            "frac_visivel": min(1.0, h_thumb / max(1, base - topo)),
+            "y": tr.top,
+        }
+
+    @staticmethod
+    def _arrastar_thumb(g: dict, fracao: float) -> bool:
+        """Leva a barra para `fracao` (0 = topo, 1 = fim) arrastando o thumb."""
+        u = ctypes.windll.user32
+        fracao = max(0.0, min(1.0, fracao))
+        try:
+            alvo = g["topo"] + int(g["curso"] * fracao)
+            meio = g["h_thumb"] // 2
+            atual = g["y"]
+            auto.SetCursorPos(g["cx"], atual + meio)
+            time.sleep(0.04)
+            u.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+            time.sleep(0.04)
+            passo = 10 if alvo > atual else -10
+            y = atual
+            while (passo > 0 and y < alvo) or (passo < 0 and y > alvo):
+                y += passo
+                u.SetCursorPos(g["cx"], y + meio)
+                time.sleep(0.01)
+            u.SetCursorPos(g["cx"], alvo + meio)
+            time.sleep(0.05)
+            u.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+            time.sleep(0.12)
+            return True
+        except Exception:
+            try:
+                u.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+            except Exception:
+                pass
+            return False
+
+    def _capturar_lista(self, popup, pasta: Path, stamp: str, tag: str) -> Path:
+        """Salva uma captura do popup da lista (o arquivo fica no log)."""
+        from PIL import ImageGrab
+
+        r = popup.BoundingRectangle
+        img = pasta / f"{stamp}_empresas_{tag}.png"
+        ImageGrab.grab(bbox=(r.left, r.top, r.right, r.bottom)).save(img)
+        return img
+
+    def _ler_lista_inteira(self, popup, pasta: Path, stamp: str) -> list[dict]:
+        """Le todas as empresas da lista, pulando com o thumb da scrollbar.
+
+        Estrategia: posiciona no topo, le uma tela, e avanca quase uma tela
+        por vez (uma linha de sobreposicao) ate o fim. Sem a scrollbar cai no
+        caminho antigo (roda do mouse + leitura ate repetir).
+        """
+        try:
+            from PIL import ImageGrab
+        except Exception as exc:
+            self.log.warn(f"PIL indisponivel para o OCR da lista: {exc}")
+            return []
+        try:
+            r = popup.BoundingRectangle
+        except Exception:
+            return []
+
+        g = self._geometria_scroll_lista(popup)
+        if g is None:
+            # Sem barra de rolagem a lista cabe inteira na tela: uma captura
+            # basta. (Antes caia no caminho da roda do mouse, que gastava
+            # ~2,7 s lendo a mesma imagem duas vezes.)
+            return self._ler_linhas_da_imagem(
+                self._capturar_lista(popup, pasta, stamp, "unica"),
+                pasta, stamp, 0,
+            ) or self._empresas_por_ocr(popup)
+
+        empresas: list[dict] = []
+        vistos: set[str] = set()
+
+        def juntar(novas: list[dict]) -> int:
+            n = 0
+            for info in novas:
+                chave = f"{info.get('codigo') or ''}|{info.get('nome') or ''}"
+                if chave.strip("|") == "" or chave in vistos:
+                    continue
+                vistos.add(chave)
+                empresas.append(info)
+                n += 1
+            return n
+
+        def captura(tag: str) -> list[dict]:
+            img = pasta / f"{stamp}_empresas_{tag}.png"
+            try:
+                ImageGrab.grab(
+                    bbox=(r.left, r.top, r.right, r.bottom)
+                ).save(img)
+            except Exception as exc:
+                self.log.warn(f"Nao consegui capturar a lista de empresas: {exc}")
+                return []
+            return self._ler_linhas_da_imagem(img, pasta, stamp, 0)
+
+        # Topo (um pouco acima, para garantir a primeira linha).
+        self._arrastar_thumb(g, -1.0)
+        g = self._geometria_scroll_lista(popup)
+        if g is None or not self._arrastar_thumb(g, 0.0):
+            return self._empresas_por_ocr(popup)
+        printadas = captura("0")
+        juntar(printadas)
+        visiveis = max(1, len(printadas))
+
+        # Quantas telas a lista tem? A fracao visivel diz a proporcao.
+        frac = g.get("frac_visivel") or 1.0
+        total_estimado = max(visiveis, int(round(visiveis / frac)))
+        # Avanca (visiveis - 1) linhas por vez: sobrepoe uma linha para nunca
+        # pular empresa, mesmo se a estimativa do total estiver imprecisa.
+        passo = max(0.03, (visiveis - 1) / max(1, total_estimado))
+
+        pos = 0.0
+        for _ in range(min(_MAX_ROLAGENS_LISTA, 40)):
+            pos = min(1.0, pos + passo)
+            # Geometria NOVA a cada passo: o thumb mudou de lugar.
+            atual = self._geometria_scroll_lista(popup)
+            if atual is None:
+                break
+            if not self._arrastar_thumb(atual, pos):
+                break
+            juntar(captura(str(round(pos * 100))))
+            if pos >= 1.0:
+                break
+        return empresas
+
     def _empresas_por_ocr(self, popup) -> list[dict]:
         """Le a lista pela imagem do popup, rolando ate o fim.
 
@@ -4884,12 +6264,21 @@ class ERP:
             assinatura = tuple(
                 (e.get("codigo", ""), e.get("nome", "")) for e in novas
             )
-            for info in novas:
+            for pos, info in enumerate(novas):
                 chave = f"{info.get('codigo') or ''}|{info.get('nome') or ''}"
                 if chave.strip("|") == "" or chave in vistos:
                     continue
                 vistos.add(chave)
                 empresas.append(info)
+                # Aproveita a leitura para gravar a posicao de cada empresa:
+                # assim a selecao nao precisa refazer OCR depois.
+                try:
+                    if info.get("codigo"):
+                        self._posicao_empresas[
+                            f"{self.cfg.base}|{info['codigo']}"
+                        ] = (pos, passo)
+                except Exception:
+                    pass
             if not novas or assinatura == assinatura_anterior:
                 break
             assinatura_anterior = assinatura
@@ -4903,12 +6292,12 @@ class ERP:
         """Rola a lista de empresas com a roda do mouse sobre o popup."""
         try:
             auto.SetCursorPos(r.left + 40, r.top + 40)
-            time.sleep(0.15)
+            time.sleep(0.05)
             if para_cima:
                 auto.WheelUp(wheelTimes=vezes)
             else:
                 auto.WheelDown(wheelTimes=vezes)
-            time.sleep(0.6)
+            time.sleep(0.3)
             return True
         except Exception:
             return False
@@ -5125,7 +6514,15 @@ class ERP:
         clique no item). A lista e lida pela mesma rotina do OCR, entao o
         indice de cada linha e conhecido.
         """
-        campo = self._campo_empresa(form)
+        # A tela aparece no MDI antes de montar os campos: a checagem barata
+        # (_tela_tem_campos, ~5 ms) evita gastar ~2,9 s procurando o combo
+        # numa janela ainda vazia (cada candidato errado custa ~0,6 s).
+        campo = None
+        if self._tela_tem_campos(form):
+            campo = self._campo_empresa(form, timeout=0.3)
+        if campo is None:
+            self.aguardar_tela_pronta(form, timeout=8.0)
+            campo = self._campo_empresa(form, timeout=0.5)
         if empresa is None or not empresa.codigo:
             if campo is None:
                 return
@@ -5182,6 +6579,13 @@ class ERP:
             try:
                 if self._popup_combo_aberto(form, campo):
                     auto.SendKeys("{Esc}")
+                # Caminho direto: digitar o nome FILTRA a lista e o Enter
+                # aplica. Sem OCR e sem rolar a lista (que tinha dezenas de
+                # linhas e chegava a levar 12 s).
+                if self._selecionar_empresa_digitando(form, campo, empresa):
+                    self.log.info(f"Empresa selecionada: {empresa.rotulo}")
+                    return
+                # Plano B: localizar na lista (OCR + barra de rolagem).
                 alvo = self._indice_empresa_na_lista(form, campo, empresa)
                 if alvo is None:
                     raise ErroERP(
@@ -5215,17 +6619,92 @@ class ERP:
             "Confira se ela aparece na lista e selecione manualmente."
         )
 
+    def _selecionar_empresa_digitando(self, form, campo, empresa: "Empresa") -> bool:
+        """Escolhe a empresa escrevendo o nome no combo (filtro do ERP).
+
+        O combo filtra a lista enquanto se escreve — o mesmo que o operador
+        faz. O nome reduz a lista a poucas linhas, entao nem e preciso rolar
+        nem ler a tela por OCR: basta confirmar que o valor do campo ficou
+        igual ao nome da empresa.
+
+        Escreve por `ValuePattern.SetValue` (uma chamada, ~0,5 s) em vez de
+        teclar letra por letra (~1 s) e NAO usa o botao Delete do combo: com
+        o combo aberto, ele sai da tela. Ordem que funciona:
+
+          1. clique no combo (abre a lista);
+          2. Ctrl+A + Delete (limpa o texto, sem fechar a lista);
+          3. escreve o nome;
+          4. Enter aplica a linha filtrada.
+
+        Devolve True quando o campo passou a mostrar a empresa desejada.
+        """
+        nome = " ".join(str(empresa.nome or "").split())
+        codigo = str(empresa.codigo or "").strip()
+        # O nome costuma bastar; se houver nomes parecidos, "nome + codigo"
+        # desempata (a linha mostra os dois).
+        tentativas = [nome]
+        if codigo:
+            tentativas.append(f"{nome} {codigo}")
+
+        for termo in tentativas:
+            if not termo:
+                continue
+            try:
+                if not self._popup_combo_aberto(form, campo):
+                    campo.Click()
+                    self._esperar_ate(
+                        lambda: self._popup_do_combo(form, campo) is not None,
+                        limite=1.5, inicial=0.04, maximo=0.15,
+                    )
+                # Limpa o texto sem sair da lista.
+                auto.SendKeys("{Ctrl}a", waitTime=0.05)
+                auto.SendKeys("{Delete}", waitTime=0.05)
+                # Escreve de uma vez (SetValue filtra igual a digitacao).
+                vp = campo.GetValuePattern()
+                if vp is not None:
+                    vp.SetValue(termo)
+                else:
+                    auto.SendKeys(termo, interval=0.03)
+                # A lista filtra enquanto escreve: deixa o ERP processar.
+                time.sleep(0.28)
+                auto.SendKeys("{Enter}", waitTime=0.1)
+                if self._esperar_ate(
+                    lambda: _empresa_confere(self.valor(campo), empresa),
+                    limite=1.2, inicial=0.05, maximo=0.2,
+                ):
+                    return True
+                if self._popup_combo_aberto(form, campo):
+                    auto.SendKeys("{Esc}")
+            except Exception as exc:
+                self.log.warn(
+                    f"Selecao por nome de empresa falhou ({termo!r}): {exc}"
+                )
+                continue
+        return False
+
     def _indice_empresa_na_lista(
         self, form, campo, empresa: "Empresa"
-    ) -> Optional[tuple[int, int]]:
-        """Descobre a linha da empresa e em que rolagem ela aparece.
+    ) -> Optional[tuple[int, float]]:
+        """Descobre a linha da empresa e em que posicao da lista ela aparece.
 
-        Devolve (indice_na_tela, rolagens_ate_ela) ou None. A lista tem barra
-        de rolagem, entao a empresa pode estar fora da primeira tela.
+        Devolve (indice_na_tela, posicao) ou None. `posicao` e a fracao da
+        barra de rolagem onde a linha aparece (0 = topo, 1 = fim); com ela a
+        selecao vai DIRETO ao ponto certo, sem rolar tela por tela.
+
+        Se a empresa ja foi localizada antes nesta sessao
+        (`self._posicao_empresas`), usa a posicao conhecida e NAO faz OCR de
+        novo — e isso que deixa a segunda rodada (e as abas seguintes) rapidas.
         """
+        chave = self._chave_posicao_empresa(empresa)
+        if chave in self._posicao_empresas:
+            indice, posicao = self._posicao_empresas[chave]
+            return indice, posicao, -1
         if not self._popup_combo_aberto(form, campo):
             campo.Click()
-            time.sleep(1.2)
+            self._esperar_ate(
+                lambda: self._popup_do_combo(form, campo) is not None,
+                limite=2.0, inicial=0.03, maximo=0.12,
+            )
         popup = self._popup_do_combo(form, campo)
         if popup is None:
             return None
@@ -5237,53 +6716,90 @@ class ERP:
         pasta = LOG_DIR / "dialogos_erp"
         pasta.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        # Volta ao topo de forma DETERMINISTICA. A roda do mouse depende da
-        # posicao anterior e as vezes "cola" no fim da lista; Home na lista
-        # sempre leva a primeira empresa.
-        self._topo_da_lista(r)
-        for rolagem in range(_MAX_ROLAGENS_LISTA):
-            img = pasta / f"{stamp}_busca_{rolagem}.png"
+
+        geo = self._geometria_scroll_lista(popup)
+        if geo is None:
+            # Sem barra de rolagem: caminho antigo (roda do mouse).
+            self._topo_da_lista(r)
+            for rolagem in range(_MAX_ROLAGENS_LISTA):
+                img = pasta / f"{stamp}_busca_{rolagem}.png"
+                try:
+                    ImageGrab.grab(
+                        bbox=(r.left, r.top, r.right, r.bottom)
+                    ).save(img)
+                except Exception:
+                    return None
+                linhas = self._ler_linhas_da_imagem(img, pasta, stamp, rolagem)
+                for indice, info in enumerate(linhas):
+                    alvo = f"{info.get('codigo', '')} {info.get('nome', '')}".strip()
+                    if _empresa_confere(alvo, empresa):
+                        self._posicao_empresas[chave] = (indice, -1)
+                        return indice, -1, int(info.get("y") or -1)
+                if not linhas or not self._rolar_lista(
+                    r, para_cima=False, vezes=1
+                ):
+                    break
+            return None
+
+        # Com a barra: pula direto ao topo e percorre as telas pelo thumb.
+        if not self._arrastar_thumb(geo, 0.0):
+            return None
+        geo = self._geometria_scroll_lista(popup) or geo
+        frac = geo.get("frac_visivel") or 1.0
+        passo = max(0.05, 1.0 - frac)
+        pos = 0.0
+        for _ in range(min(_MAX_ROLAGENS_LISTA, 40)):
+            img = pasta / f"{stamp}_busca_{round(pos * 100)}.png"
             try:
-                ImageGrab.grab(bbox=(r.left, r.top, r.right, r.bottom)).save(img)
+                ImageGrab.grab(
+                    bbox=(r.left, r.top, r.right, r.bottom)
+                ).save(img)
             except Exception:
                 return None
-            linhas = self._ler_linhas_da_imagem(img, pasta, stamp, rolagem)
+            linhas = self._ler_linhas_da_imagem(img, pasta, stamp, 0)
             for indice, info in enumerate(linhas):
-                # Compara pelo codigo+nome: o `texto` inclui a cidade, o que
-                # atrapalha a conferência.
                 alvo = f"{info.get('codigo', '')} {info.get('nome', '')}".strip()
                 if _empresa_confere(alvo, empresa):
-                    # Guarda a posicao vertical lida pelo OCR: o clique usa
-                    # essa coordenada em vez de redetectar as faixas.
-                    return indice, rolagem, int(info.get("y") or -1)
-            if not linhas or not self._rolar_lista(r, para_cima=False, vezes=1):
+                    self._posicao_empresas[chave] = (indice, pos)
+                    return indice, pos, int(info.get("y") or -1)
+            if pos >= 1.0:
+                break
+            pos = min(1.0, pos + passo)
+            atual = self._geometria_scroll_lista(popup)
+            if atual is None or not self._arrastar_thumb(atual, pos):
                 break
         return None
+
+    def _chave_posicao_empresa(self, empresa: "Empresa") -> str:
+        """Chave do cache de posicoes (depende da instancia e da empresa)."""
+        return f"{self.cfg.base}|{empresa.codigo}"
 
     def _topo_da_lista(self, r) -> None:
         """Leva a lista aberta para a primeira linha (roda do mouse).
 
         Nao usa Home/End: no combo DevExpress essas teclas podem mover a
-        selecao em vez de rolar, e a roda com o ponteiro sobre o popup ja se
-        mostrou confiavel na leitura completa da lista.
+        selecao em vez de rolar. A roda sobe de uma vez (a lista tem poucas
+        linhas visiveis) e a pausa e curta.
         """
         try:
             auto.SetCursorPos(r.left + 40, r.top + 40)
-            time.sleep(0.15)
+            time.sleep(0.05)
             auto.WheelUp(wheelTimes=20)
-            time.sleep(0.5)
+            time.sleep(0.2)
         except Exception:
             pass
 
     def _clicar_linha_da_lista(
-        self, form, campo, alvo: tuple[int, int, int]
+        self, form, campo, alvo: tuple[int, float, int]
     ) -> None:
-        """Abre a lista, rola ate a tela certa e clica na linha.
+        """Abre a lista, vai ate a tela certa e clica na linha.
 
-        `alvo` = (indice, rolagens, y_lido). O `y_lido` vem do OCR da busca e e
-        o mais confiavel: clicar nele e a mesma linha que foi conferida.
+        `alvo` = (indice, posicao, y_lido). `posicao` e a fracao da barra de
+        rolagem onde a linha aparece (o thumb pula direto ate la; `-1` = topo,
+        usado no caminho antigo). O `y_lido` vem do OCR da busca e e o mais
+        confiavel: clicar nele e a mesma linha que foi conferida.
         """
-        indice, rolagens, y_lido = alvo
+        indice, posicao, y_lido = alvo
         if not self._popup_combo_aberto(form, campo):
             campo.Click()
             # Espera o popup aparecer em vez de dormir 1,2 s fixos.
@@ -5302,19 +6818,25 @@ class ERP:
         pasta = LOG_DIR / "dialogos_erp"
         pasta.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        # Mesmo caminho da busca: topo, depois desce `rolagens` vezes.
-        self._topo_da_lista(r)
-        for _ in range(rolagens):
-            if not self._rolar_lista(r, para_cima=False, vezes=1):
-                break
+        if posicao is None or posicao < 0:
+            # Caminho antigo (sem barra de rolagem): topo + roda do mouse.
+            self._topo_da_lista(r)
+            for _ in range(int(max(0, posicao or 0))):
+                if not self._rolar_lista(r, para_cima=False, vezes=1):
+                    break
+        else:
+            geo = self._geometria_scroll_lista(popup)
+            if geo is not None:
+                # Direto ao ponto: ~100 ms em vez de uma roda por tela.
+                self._arrastar_thumb(geo, posicao)
         img = pasta / f"{stamp}_clique.png"
         ImageGrab.grab(bbox=(r.left, r.top, r.right, r.bottom)).save(img)
-        # Rele a tela para clicar na posicao do OCR atual (a rolagem pode ter
-        # parado em um ponto ligeiramente diferente).
-        linhas = self._ler_linhas_da_imagem(img, pasta, stamp, 0)
+        # Para clicar so precisamos da ALTURA da linha: a deteccao de faixas
+        # por pixels e muito mais rapida que OCR (que so serve para ler texto).
+        # Antes o clique relia a tela toda por OCR a cada vez.
         y_clique = -1
-        if indice < len(linhas):
-            y_clique = int(linhas[indice].get("y") or -1)
+        if y_lido and y_lido > 0:
+            y_clique = int(y_lido)
         if y_clique < 0:
             faixas = self._faixas_de_texto(img)
             if indice >= len(faixas):
@@ -8169,6 +9691,7 @@ def executar_lote_paralelo(
                             reconectar_pendente[0] = False
                             sinal_painel("fim", "ERP sem conexao com o servidor")
                             sessao_expirada = True
+                            erp.sessao_expirada = True
                             abortado = True
                             fila.clear()
                             break
@@ -8196,6 +9719,7 @@ def executar_lote_paralelo(
                     )
                     sinal_painel("fim", "ERP sem conexao com o servidor")
                     sessao_expirada = True
+                    erp.sessao_expirada = True
                     abortado = True
                     # Os blocos que ainda nao comecaram ficam PENDENTES: nao
                     # houve falha deles, so nao deu tempo. Antes viravam FALHA e
@@ -8263,6 +9787,7 @@ def executar_lote_paralelo(
                         sinal_painel("fim", "Sessao do ERP expirou")
                         abortado = True
                         sessao_expirada = True
+                        erp.sessao_expirada = True
                         for bloco_restante in fila:
                             for d_restante in bloco_restante.dias:
                                 estado.set(
@@ -8294,6 +9819,7 @@ def executar_lote_paralelo(
                             sinal_painel("fim", "Sessao do ERP expirou")
                             abortado = True
                             sessao_expirada = True
+                            erp.sessao_expirada = True
                             for bloco_restante in fila:
                                 for d_restante in bloco_restante.dias:
                                     estado.set(
@@ -8422,8 +9948,15 @@ def executar_lote_paralelo(
     print("=" * 78)
     if cfg.mostrar_console:
         mostrar_console("Baixador XML - Adaptive Business")
-    sinal_painel("fim", "Concluido")
+    if sessao_expirada:
+        # Quem chama (modo insistente) precisa saber que insistir nao adianta:
+        # a sessao morreu e exige login manual.
+        sinal_fim("Sessao do ERP expirou - faca login e continue")
+    else:
+        sinal_fim("Concluido")
     return finais_lista
+
+
 def executar_lote(
     erp: ERP,
     plan: Planilha,
@@ -8436,11 +9969,202 @@ def executar_lote(
     forcar: bool = False,
     interativo: bool = True,
     trabalho: Optional[Trabalho] = None,
+    escopo: str = "pendentes",
 ) -> list[ResultadoDia]:
+    """Roda os dias e, no modo insistente, recomeca sozinho ate terminar.
+
+    Sem `modo_insistente` (padrao), e uma rodada so — igual sempre foi.
+    Com o modo ligado, a cada rodada que terminar com dias faltando o
+    programa espera `insistente_espera` segundos (5 min por padrao) e
+    recomeca. Para quando:
+
+    - o trabalho nao tem mais dias faltando;
+    - o operador para (Parar no painel / F12);
+    - o ERP perdeu o login (insistir nao resolve sem alguem logar de novo);
+    - passa de `insistente_limite_horas` (se diferente de 0).
+
+    `escopo` decide QUAIS dias cada rodada seguinte processa:
+      "pendentes" (padrao) = tudo que falta (PENDENTE/FALHA/ABORTADO);
+      "falhas" = so os que falharam (usado com --falhas), sem pegar os
+      PENDENTES de outros dias do trabalho.
+    """
+    tentar_insistir = (
+        not teste
+        and trabalho is not None
+        and bool(getattr(cfg, "modo_insistente", False))
+    )
+    if not tentar_insistir:
+        return _executar_lote_uma_volta(
+            erp, plan, estado, cfg, log, dias,
+            teste=teste, forcar=forcar, interativo=interativo,
+            trabalho=trabalho,
+        )
+    # Enquanto o laco roda, as rodadas nao publicam "fim" no painel.
+    global INSISTINDO
+    INSISTINDO = True
+    try:
+        return _laco_insistente(
+            erp, plan, estado, cfg, log, dias,
+            forcar=forcar, interativo=interativo, trabalho=trabalho,
+            escopo=escopo,
+        )
+    finally:
+        INSISTINDO = False
+
+
+def _laco_insistente(
+    erp: ERP,
+    plan: Planilha,
+    estado: Estado,
+    cfg: Config,
+    log: Log,
+    dias: list[date],
+    *,
+    forcar: bool,
+    interativo: bool,
+    trabalho: "Trabalho",
+    escopo: str,
+) -> list[ResultadoDia]:
+    """O laco do modo insistente (chamado por `executar_lote`)."""
+    def faltantes() -> list[date]:
+        """O que ainda falta DENTRO do escopo desta execucao."""
+        if escopo == "falhas":
+            return trabalho.falhas()
+        return trabalho.pendentes()
+
+    limite_horas = float(getattr(cfg, "insistente_limite_horas", 0) or 0)
+    espera = max(0.0, float(getattr(cfg, "insistente_espera", 300) or 0))
+    t_inicio = time.time()
+    rodada = 0
     resultados: list[ResultadoDia] = []
+    pendentes = list(dias)
+    # Detecta rodadas que nao andaram nada (ex.: a lista veio vazia). Sem isto,
+    # um problema silencioso faria o laco girar para sempre a cada 5 minutos.
+    sem_progresso = 0
+    anteriores: Optional[set[str]] = None
+    log.info(
+        f"Modo insistente LIGADO: recomeca a cada {_fmt_espera(espera)} "
+        f"enquanto faltar dia"
+        + (f" (limite {limite_horas:g} h)." if limite_horas > 0 else " (sem limite de horas).")
+    )
+    while True:
+        rodada += 1
+        checar_aborto()
+        # Zera o sinal de sessao expirada: o valor que importa e o da rodada.
+        erp.sessao_expirada = False
+        if rodada > 1:
+            print()
+            print("=" * 78)
+            print(
+                f"*** MODO INSISTENTE: rodada {rodada} | "
+                f"{len(pendentes)} dia(s) faltando ***"
+            )
+            print("=" * 78)
+            log.info(
+                f"Modo insistente: rodada {rodada} com {len(pendentes)} "
+                "dia(s) faltando."
+            )
+        resultados = _executar_lote_uma_volta(
+            erp, plan, estado, cfg, log, pendentes,
+            teste=False, forcar=forcar, interativo=interativo,
+            trabalho=trabalho,
+        )
+
+        # O trabalho e a fonte da verdade: ele e regravado a cada dia.
+        faltando = faltantes()
+        if not faltando:
+            print()
+            print("*** MODO INSISTENTE: trabalho concluido, nada mais a fazer. ***")
+            log.resumo("Modo insistente: trabalho concluido.")
+            sinal_painel("fim", "Trabalho concluido (modo insistente)")
+            break
+        # A sessao do ERP morreu: insistir nao resolve sem alguem logar de novo.
+        if getattr(erp, "sessao_expirada", False) or getattr(
+            erp, "erro_sessao", False
+        ):
+            print()
+            print(
+                "*** MODO INSISTENTE: o ERP perdeu a conexao/sessao. ***\n"
+                "Faca login de novo no ERP e use 'Continuar trabalho'. "
+                "O modo insistente nao insiste em erro de login."
+            )
+            log.error(
+                "Modo insistente interrompido: ERP sem conexao/sessao "
+                "(precisa de login manual)."
+            )
+            sinal_painel("fim", "ERP sem conexao - faca login e continue")
+            break
+        if limite_horas > 0 and (
+            time.time() - t_inicio
+        ) / 3600.0 >= limite_horas:
+            print()
+            print(
+                f"*** MODO INSISTENTE: limite de {limite_horas:g} h atingido; "
+                f"ainda faltam {len(faltando)} dia(s). ***"
+            )
+            log.warn(
+                f"Modo insistente: limite de {limite_horas:g} h atingido com "
+                f"{len(faltando)} dia(s) faltando."
+            )
+            sinal_painel("fim", "Modo insistente: limite de tempo atingido")
+            break
+
+        pendentes = faltando
+        # Trava de seguranca: se a rodada nao mudou NADA (mesmos dias faltando,
+        # sem erro de sessao), insistir seria girar em falso para sempre.
+        assinatura = {d.isoformat() for d in faltando}
+        if assinatura == anteriores:
+            sem_progresso += 1
+        else:
+            sem_progresso = 0
+            anteriores = assinatura
+        if sem_progresso >= 3:
+            print()
+            print(
+                "*** MODO INSISTENTE: 3 rodadas seguidas sem nenhum progresso. ***\n"
+                "Parando para nao ficar tentando em vazio. Os dias que falharam "
+                "estao no log; use 'Continuar trabalho' quando quiser tentar de novo."
+            )
+            log.error(
+                "Modo insistente interrompido: 3 rodadas seguidas sem "
+                f"progresso ({len(faltando)} dia(s) faltando)."
+            )
+            sinal_painel("fim", "Modo insistente: parado por falta de progresso")
+            break
+        esperar_insistente(
+            espera, log,
+            motivo=f"{len(faltando)} dia(s) faltando",
+        )
+    return resultados
+
+
+def _executar_lote_uma_volta(
+    erp: ERP,
+    plan: Planilha,
+    estado: Estado,
+    cfg: Config,
+    log: Log,
+    dias: list[date],
+    *,
+    teste: bool = False,
+    forcar: bool = False,
+    interativo: bool = True,
+    trabalho: Optional[Trabalho] = None,
+) -> list[ResultadoDia]:
+    """Uma rodada de download (o modo insistente chama isto varias vezes)."""
+    resultados: list[ResultadoDia] = []
+    # No modo insistente a rodada nao e o fim do programa: cada uma nao deve
+    # anunciar "fim" (o painel acharia que acabou e roubaria o foco entre as
+    # rodadas). O `fim` de verdade e publicado por quem chamou.
+    insistindo = bool(getattr(cfg, "modo_insistente", False)) and trabalho is not None
+
+    def sinal_fim(texto: str = "Concluido") -> None:
+        if not insistindo:
+            sinal_painel("fim", texto)
+
     if not dias:
         print("Nenhum dia para processar.")
-        sinal_painel("fim", "Nenhum dia para processar")
+        sinal_fim("Nenhum dia para processar")
         return resultados
     print()
     print(f"Vao ser processados {len(dias)} dia(s).")
@@ -8568,6 +10292,7 @@ def executar_lote(
                 log.error(
                     f"Rodada interrompida: ERP sem conexao com o servidor ({exc})."
                 )
+                erp.sessao_expirada = True
                 sinal_painel("fim", "Sessao do ERP expirou - faca login e continue")
                 for d_restante in fila[i - 1:]:
                     if d_restante == d:
@@ -11029,6 +12754,19 @@ def conferir_antes_de_continuar(
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    # Opcoes internas do aviso flutuante: o EXE precisa de um jeito de rodar
+    # o toast num processo proprio (nao aceita `python -c`). Ficam antes do
+    # argparse e sem help para nao poluir a lista de opcoes do usuario.
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "--toast" in argv:
+        _toast_processo_main()
+        return 0
+    if "--toast-liberado" in argv:
+        indice = argv.index("--toast-liberado")
+        texto = argv[indice + 1] if indice + 1 < len(argv) else ""
+        _balao_liberado_main(texto)
+        return 0
+
     parser = argparse.ArgumentParser(
         description="Baixa XMLs do ERP Adaptive Business e registra em um arquivo de trabalho JSON."
     )
@@ -11059,6 +12797,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                         help="processa SOMENTE estas datas (pode repetir: --dias 01/03/2025 --dias 02/03/2025)")
     parser.add_argument("--retentativas", type=int,
                         help="voltas extras para os dias que ficarem em FALHA nesta rodada")
+    parser.add_argument("--insistente", action="store_true",
+                        help="modo insistente: espera e recomeca sozinho enquanto faltar dia")
+    parser.add_argument("--insistente-espera", type=int, dest="insistente_espera",
+                        help="segundos entre as rodadas do modo insistente (padrao 300)")
+    parser.add_argument("--insistente-horas", type=float, dest="insistente_horas",
+                        help="limite de horas do modo insistente (padrao 0 = sem limite)")
     parser.add_argument("--base", help="nome da base no titulo do ERP")
     parser.add_argument("--pasta", help="pasta destino dos XMLs")
     parser.add_argument("--situacao", help="nome da situacao no ERP (ex.: Confirmado)")
@@ -11116,6 +12860,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         cfg.limite_periodo = args.limite
     if args.retentativas is not None:
         cfg.retentativas_falhas = max(0, args.retentativas)
+    if args.insistente:
+        cfg.modo_insistente = True
+    if args.insistente_espera is not None:
+        cfg.insistente_espera = max(0, int(args.insistente_espera))
+    if args.insistente_horas is not None:
+        cfg.insistente_limite_horas = max(0.0, float(args.insistente_horas))
     if args.modo_trabalho:
         cfg.modo_trabalho = True
     if args.sem_modo_trabalho:
@@ -11156,6 +12906,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             "timeout_sem_progresso": cfg.timeout_sem_progresso,
             "timeout_sem_progresso_erp": cfg.timeout_sem_progresso_erp,
             "retentativas_falhas": cfg.retentativas_falhas,
+            "modo_insistente": bool(cfg.modo_insistente),
+            "insistente_espera": int(cfg.insistente_espera),
+            "insistente_limite_horas": float(cfg.insistente_limite_horas),
             "verificar_conexao": cfg.verificar_conexao,
             "erp_porta": cfg.erp_porta,
             "conferir_antes_continuar": cfg.conferir_antes_continuar,
@@ -11541,19 +13294,30 @@ def main(argv: Optional[list[str]] = None) -> int:
                     print("Trabalho concluido! Nao faltam dias.")
                 return 0
             erp.localizar()
-            executar_lote(
-                erp, plan, estado, cfg, log, pend,
-                teste=args.teste,
-                forcar=(
-                    bool(t.data.get("refazer"))
-                    or bool(args.sem_registros)
-                    or bool(args.dias)
-                ),
-                interativo=False,
-                trabalho=None if args.teste else t,
+            # `--dias` e `--sem-registros` sao operacoes pontuais sobre uma
+            # lista fixa: o modo insistente nao se aplica (insistiria em dias
+            # de fora do escopo). `--falhas` insiste so nas falhas.
+            insistir_aqui = bool(cfg.modo_insistente) and not (
+                args.dias or args.sem_registros
             )
+            cfg_insistente_anterior = cfg.modo_insistente
+            cfg.modo_insistente = insistir_aqui
+            try:
+                executar_lote(
+                    erp, plan, estado, cfg, log, pend,
+                    teste=args.teste,
+                    forcar=(
+                        bool(t.data.get("refazer"))
+                        or bool(args.sem_registros)
+                        or bool(args.dias)
+                    ),
+                    interativo=False,
+                    trabalho=None if args.teste else t,
+                    escopo="falhas" if args.falhas else "pendentes",
+                )
+            finally:
+                cfg.modo_insistente = cfg_insistente_anterior
             return 0
-
         modo_periodo = args.periodo or (args.de is not None or args.ate is not None)
 
         if args.teste and not (args.data or modo_periodo or args.pendentes):
@@ -11657,16 +13421,21 @@ def main(argv: Optional[list[str]] = None) -> int:
                     print("Trabalho concluido! Nao faltam dias.")
                 return 0
             erp.localizar()
-            executar_lote(
-                erp, plan, estado, cfg, log, pend,
-                forcar=(
-                    bool(t.data.get("refazer"))
-                    or bool(args.sem_registros)
-                    or bool(args.dias)
-                ),
-                interativo=False,
-                trabalho=t,
-            )
+            # Aviso flutuante (toast) do modo trabalho: fica na tela ate o fim.
+            iniciar_aviso_flutuante(cfg, log, f"Preparando: {t.resumo()}")
+            try:
+                executar_lote(
+                    erp, plan, estado, cfg, log, pend,
+                    forcar=(
+                        bool(t.data.get("refazer"))
+                        or bool(args.sem_registros)
+                        or bool(args.dias)
+                    ),
+                    interativo=False,
+                    trabalho=t,
+                )
+            finally:
+                fechar_aviso_flutuante()
             return 0
 
         # Dias pendentes (sem trabalho)
@@ -11683,11 +13452,17 @@ def main(argv: Optional[list[str]] = None) -> int:
                 print("Nada para fazer.")
                 return 0
             erp.localizar()
-            executar_lote(
-                erp, plan, estado, cfg, log, dias,
-                teste=args.teste, forcar=args.forcar,
-                interativo=False, trabalho=None,
+            iniciar_aviso_flutuante(
+                cfg, log, f"{len(dias)} dia(s) pendente(s) no periodo"
             )
+            try:
+                executar_lote(
+                    erp, plan, estado, cfg, log, dias,
+                    teste=args.teste, forcar=args.forcar,
+                    interativo=False, trabalho=None,
+                )
+            finally:
+                fechar_aviso_flutuante()
             return 0
 
         menu(cfg, erp, plan, estado, log)
